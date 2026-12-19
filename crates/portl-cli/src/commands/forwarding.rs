@@ -1,10 +1,13 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::Connection;
+use portl_core::delta;
 use portl_core::net::PeerSession;
+use portl_core::net::tcp_client::{TcpForwardStats, open_delta_tcp};
 use portl_core::net::{
     LocalUdpForwardHandle, LocalUnixForwardListener, UnixListenControl,
     bind_local_forward_listener, bind_local_unix_listener, open_tcp, open_udp, open_unix,
@@ -15,7 +18,7 @@ use portl_core::net::{
 use portl_core::ticket::schema::{Capabilities, PortRule};
 use portl_proto::udp_v1::UdpBind;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::commands::network_lifecycle::{self, Backoff};
 use crate::commands::peer_resolve::ConnectedPeer;
@@ -44,6 +47,8 @@ impl ForwardingArgs {
                 unix_l.push(spec.clone());
             } else if spec.ends_with("/udp") {
                 udp.push(udp::parse_local_spec(spec)?);
+            } else if spec.ends_with("/delta") {
+                bail!("/delta is only supported by portl tcp -L");
             } else {
                 tcp.push(tcp::parse_local_spec(spec)?);
             }
@@ -256,11 +261,14 @@ impl ForwardPlan {
         connected: Option<&ConnectedPeer>,
         cleanup_explicit: bool,
     ) -> Result<ForwardRuntime> {
-        let (peer_tx, peer_rx) = watch::channel(connected.map(|peer| ForwardPeer::new(peer, 0)));
+        let wants_delta = self.tcp.iter().any(|spec| spec.delta);
+        let (peer_tx, peer_rx) =
+            watch::channel(connected.map(|peer| ForwardPeer::new(peer, 0, wants_delta)));
         let mut runtime = ForwardRuntime {
             tasks: Vec::new(),
             listen_controls: Vec::new(),
             peer_tx: Some(peer_tx),
+            wants_delta,
             generation: 0,
             cleanup_unix_paths: Vec::new(),
         };
@@ -327,6 +335,7 @@ impl ForwardPlan {
                     spec.local_addr(),
                     spec.remote_host,
                     spec.remote_port,
+                    spec.delta,
                 )));
         }
         for (spec, listener) in dynamic_listeners {
@@ -473,7 +482,7 @@ impl ForwardPlan {
         }
 
         if !dynamic_listeners.is_empty() {
-            let (_, peer_rx) = watch::channel(Some(ForwardPeer::new(connected, 0)));
+            let (_, peer_rx) = watch::channel(Some(ForwardPeer::new(connected, 0, false)));
             for (listener, local_addr) in dynamic_listeners {
                 tasks.push(tokio::spawn(run_resilient_socks_listener(
                     listener,
@@ -535,6 +544,7 @@ impl ForwardPlan {
             listen_controls,
             peer_tx: None,
             generation: 0,
+            wants_delta: false,
             cleanup_unix_paths: Vec::new(),
         })
     }
@@ -545,21 +555,41 @@ struct ForwardStartOptions {
     cleanup_explicit_unix_sockets: bool,
 }
 
+const MAX_DELTA_STREAMS: usize = 8;
+
+struct DeltaPeer {
+    history: delta::History,
+    streams: Semaphore,
+}
+
 #[derive(Clone)]
 struct ForwardPeer {
     connection: Connection,
     session: PeerSession,
     generation: u64,
-    udp_fanout: std::sync::Arc<std::sync::OnceLock<portl_core::net::udp_client::UdpDatagramFanout>>,
+    delta: Option<Arc<DeltaPeer>>,
+    udp_fanout: Arc<std::sync::OnceLock<portl_core::net::udp_client::UdpDatagramFanout>>,
 }
 
 impl ForwardPeer {
-    fn new(connected: &ConnectedPeer, generation: u64) -> Self {
+    fn new(connected: &ConnectedPeer, generation: u64, wants_delta: bool) -> Self {
+        let delta = if !wants_delta {
+            None
+        } else if connected.session.supports_alpn(delta::ALPN) {
+            Some(Arc::new(DeltaPeer {
+                history: delta::History::default(),
+                streams: Semaphore::new(MAX_DELTA_STREAMS),
+            }))
+        } else {
+            eprintln!("Peer did not advertise /delta; using ordinary TCP for this connection.");
+            None
+        };
         Self {
             connection: connected.connection.clone(),
             session: connected.session.clone(),
             generation,
-            udp_fanout: std::sync::Arc::new(std::sync::OnceLock::new()),
+            delta,
+            udp_fanout: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -589,6 +619,7 @@ async fn run_resilient_tcp_forward_listener(
     local_addr: String,
     remote_host: String,
     remote_port: u16,
+    use_delta: bool,
 ) -> Result<()> {
     let mut clients = tokio::task::JoinSet::new();
     loop {
@@ -606,13 +637,29 @@ async fn run_resilient_tcp_forward_listener(
         let remote_host = remote_host.clone();
         clients.spawn(async move {
             let started = Instant::now();
-            tracing::info!(
-                message = %format!(
-                    "[tcp -L {local_addr}] opened client={client_addr} -> remote {remote_host}:{remote_port}"
+            if !use_delta {
+                tracing::info!(
+                    message = %format!(
+                        "[tcp -L {local_addr}] opened client={client_addr} -> remote {remote_host}:{remote_port}"
+                    ),
+                    "tcp forwarding event"
+                );
+            }
+            let result = forward_resilient_tcp_client(
+                local,
+                peer_rx,
+                &remote_host,
+                remote_port,
+                use_delta,
+            )
+            .await;
+            match result {
+                Ok(_) if use_delta => {}
+                Err(_) if use_delta => tracing::warn!(
+                    target: "portl_delta",
+                    event = "portl.delta.failed",
+                    "TCP forward failed"
                 ),
-                "tcp forwarding event"
-            );
-            match forward_resilient_tcp_client(local, peer_rx, &remote_host, remote_port).await {
                 Ok(stats) => tracing::info!(
                     message = %portl_core::net::tcp_client::format_close_line(&local_addr, client_addr, started.elapsed(), stats),
                     "tcp forwarding event"
@@ -635,18 +682,72 @@ async fn forward_resilient_tcp_client(
     peer_rx: watch::Receiver<Option<ForwardPeer>>,
     remote_host: &str,
     remote_port: u16,
-) -> Result<portl_core::net::tcp_client::TcpForwardStats> {
+    use_delta: bool,
+) -> Result<TcpForwardStats> {
     let peer = peer_rx
         .borrow()
         .clone()
         .context("forward unavailable while peer reconnects")?;
+    if use_delta {
+        // Choose once, before opening a destination. A rejected or broken stream
+        // must never re-open the connection or replay already dispatched bytes.
+        if let Some(state) = &peer.delta
+            && let Ok(_permit) = state.streams.try_acquire()
+        {
+            tracing::info!(target: "portl_delta", event = "portl.delta.open", mode = "delta");
+            let (send, recv) = network_lifecycle::stream_setup(
+                "delta TCP forward setup",
+                open_delta_tcp(&peer.connection, &peer.session, remote_host, remote_port),
+            )
+            .await?;
+            let stats = delta::client(
+                local,
+                send,
+                recv,
+                state.history.clone(),
+                remote_host,
+                remote_port,
+            )
+            .await?;
+            tracing::info!(
+                target: "portl_delta",
+                event = "portl.delta.close",
+                mode = "delta",
+                upstream_bytes = stats.upstream_bytes,
+                downstream_bytes = stats.downstream_bytes,
+                framed_bytes = stats.framed_bytes,
+                independent = stats.independent,
+                deltas = stats.deltas,
+                raw_bytes = stats.raw_bytes,
+            );
+            return Ok(TcpForwardStats {
+                upstream_bytes: stats.upstream_bytes,
+                downstream_bytes: stats.downstream_bytes,
+            });
+        }
+        let reason = if peer.delta.is_some() {
+            "capacity"
+        } else {
+            "not_advertised"
+        };
+        tracing::info!(target: "portl_delta", event = "portl.delta.open", mode = "tcp", reason);
+    }
     let (send, recv) = network_lifecycle::stream_setup(
         "TCP forward setup",
         open_tcp(&peer.connection, &peer.session, remote_host, remote_port),
     )
     .await?;
     let (upstream_bytes, downstream_bytes) = forward_stream(local, recv, send).await?;
-    Ok(portl_core::net::tcp_client::TcpForwardStats {
+    if use_delta {
+        tracing::info!(
+            target: "portl_delta",
+            event = "portl.delta.close",
+            mode = "tcp",
+            upstream_bytes,
+            downstream_bytes,
+        );
+    }
+    Ok(TcpForwardStats {
         upstream_bytes,
         downstream_bytes,
     })
@@ -898,6 +999,7 @@ pub(crate) struct ForwardRuntime {
     tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
     listen_controls: Vec<UnixListenControl>,
     peer_tx: Option<watch::Sender<Option<ForwardPeer>>>,
+    wants_delta: bool,
     generation: u64,
     cleanup_unix_paths: Vec<PathBuf>,
 }
@@ -913,7 +1015,11 @@ impl ForwardRuntime {
                 return;
             }
             self.generation = self.generation.saturating_add(1);
-            peer_tx.send_replace(Some(ForwardPeer::new(connected, self.generation)));
+            peer_tx.send_replace(Some(ForwardPeer::new(
+                connected,
+                self.generation,
+                self.wants_delta,
+            )));
         }
     }
 
@@ -1052,6 +1158,101 @@ mod tests {
         assert_eq!(plan.tcp.len(), 1);
         assert_eq!(plan.udp.len(), 1);
         assert_eq!(plan.unix.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delta_selection_is_per_listener_and_per_peer_without_replay() {
+        use crate::commands::tcp::parse_local_spec;
+        use portl_core::delta::ALPN;
+        use tokio::io::AsyncReadExt;
+
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain.local_addr().unwrap();
+        let port = unused_tcp_port().await;
+        let delta_addr = format!("127.0.0.1:{port}");
+        let forward_plan = super::ForwardPlan {
+            tcp: vec![
+                parse_local_spec(&format!("{port}:1234/delta")).unwrap(),
+                parse_local_spec(&format!("{}:1234", plain_addr.port())).unwrap(),
+            ],
+            ..super::ForwardPlan::default()
+        };
+        drop(plain);
+        let mut runtime = forward_plan.start_persistent().await.unwrap();
+        let (old, server) = echo_test_peer().await;
+        runtime.reconnect(&old);
+        tcp_test_exchange(&delta_addr, b"unadvertised").await;
+        finish_connected_test_peer(old, server).await;
+
+        let (mut first, server) = echo_test_peer().await;
+        first.session.supported_alpns = vec![String::from_utf8_lossy(ALPN).into_owned()];
+        runtime.reconnect(&first);
+        tcp_test_exchange(&plain_addr.to_string(), b"not opted in").await;
+        let state = runtime
+            .peer_tx
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .delta
+            .clone()
+            .unwrap();
+        let _full = state
+            .streams
+            .try_acquire_many(u32::try_from(super::MAX_DELTA_STREAMS).unwrap())
+            .unwrap();
+        runtime.reconnect(&first);
+        tcp_test_exchange(&delta_addr, b"at capacity").await;
+        finish_connected_test_peer(first, server).await;
+
+        // The previous generation is still at capacity. A fresh peer must use
+        // delta, and even a negative ACK must not cause a second open.
+        let (mut second, server) = connected_test_peer_with_handler(|connection| async move {
+            let (mut send, recv) = connection.accept_bi().await.unwrap();
+            let mut recv = portl_core::io::BufferedRecv::new(recv, Vec::new());
+            let req = recv
+                .read_frame::<portl_proto::tcp_v1::TcpReq>(4096)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.preamble.alpn.as_bytes(), ALPN);
+            let ack = portl_proto::tcp_v1::TcpAck {
+                ok: false,
+                error: None,
+            };
+            send.write_all(&postcard::to_stdvec(&ack).unwrap())
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            assert!(connection.accept_bi().await.is_err(), "replayed TCP open");
+        })
+        .await;
+        second.session.supported_alpns = vec![String::from_utf8_lossy(ALPN).into_owned()];
+        runtime.reconnect(&second);
+        let mut client = tokio::net::TcpStream::connect(&delta_addr).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        finish_connected_test_peer(second, server).await;
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn delta_is_not_a_generic_session_forward_or_a_unix_path_suffix() {
+        let mut args = ForwardingArgs {
+            local: vec!["127.0.0.1:18317:127.0.0.1:8317/delta".to_owned()],
+            remote: Vec::new(),
+        };
+        let err = args.parse("remote-dev", "local-dev").unwrap_err();
+        assert!(err.to_string().contains("portl tcp -L"));
+        args.local = vec!["/tmp/delta".to_owned()];
+        assert_eq!(args.parse("remote-dev", "local-dev").unwrap().unix.len(), 1);
     }
 
     #[test]
@@ -1718,7 +1919,7 @@ mod tests {
             })
             .await;
         let (peer_tx, peer_rx) =
-            tokio::sync::watch::channel(Some(super::ForwardPeer::new(&connected, 0)));
+            tokio::sync::watch::channel(Some(super::ForwardPeer::new(&connected, 0, false)));
         let (mut client, bridge): (
             Box<dyn AsyncWrite + Unpin + Send>,
             tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -1741,7 +1942,7 @@ mod tests {
             (
                 Box::new(client),
                 tokio::spawn(async move {
-                    super::forward_resilient_tcp_client(local, peer_rx, "127.0.0.1", 1234)
+                    super::forward_resilient_tcp_client(local, peer_rx, "127.0.0.1", 1234, false)
                         .await
                         .map(|_| ())
                 }),
@@ -1753,7 +1954,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // Publish a replacement generation while the original client remains open.
-        peer_tx.send_replace(Some(super::ForwardPeer::new(&connected, 1)));
+        peer_tx.send_replace(Some(super::ForwardPeer::new(&connected, 1, false)));
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(5), bridge)
                 .await

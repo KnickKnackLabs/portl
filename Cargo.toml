@@ -44,6 +44,7 @@ bytes        = "1"
 socket2      = "0.6"
 futures-util = "0.3"
 http         = "1"
+httparse     = "1"
 dashmap      = "6"
 # NO_PROXY matching: reuse the exact matcher reqwest applies to iroh's
 # internal HTTP clients so portl's relay proxy choice agrees with them.
@@ -130,6 +131,7 @@ bollard     = "0.17"
 reqwest     = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "blocking"] }
 tar         = "0.4"
 zstd        = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 url         = "2"
 wiremock    = "0.6"
 

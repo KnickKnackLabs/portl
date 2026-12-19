@@ -7,6 +7,11 @@ All notable changes land here. This project follows
 
 ## 0.16.1 — 2026-11-21
 
+### Added
+
+- Opt in to upload compression per loopback TCP forward with `portl tcp -L
+  …/delta`. Replies still stream unchanged, and older agents use ordinary TCP.
+
 ### Changed
 
 - Cut idle CPU on macOS by about 70–90% for both the agent and long-running

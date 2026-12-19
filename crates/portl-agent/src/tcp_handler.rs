@@ -1,19 +1,20 @@
-use std::sync::Arc;
-
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, SendStream};
+use portl_core::delta::{self, History};
 use portl_core::net::stream_priority;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
-use crate::AgentState;
 use crate::audit;
 use crate::caps_enforce::{tcp_listen_permits, tcp_permits};
 use crate::session::Session;
 use crate::stream_io::BufferedRecv;
 
 const MAX_TCP_REQ_BYTES: usize = 64 * 1024;
+// Bound decoder memory across all connections, including long-lived keepalives.
+static DELTA_STREAMS: Semaphore = Semaphore::const_new(32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TcpReqBody {
@@ -24,37 +25,28 @@ struct TcpReqBody {
 pub(crate) async fn serve_stream(
     connection: Connection,
     session: Session,
-    _state: Arc<AgentState>,
     send: SendStream,
-    recv: BufferedRecv,
+    mut recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
+    history: Option<History>,
 ) -> Result<()> {
     if preamble.peer_token != session.peer_token {
         bail!("invalid tcp preamble")
     }
 
-    match preamble.alpn.as_str() {
-        value if value == String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1) => {
-            serve_v1_connect(session, send, recv, preamble).await
+    match (preamble.alpn.as_bytes(), &history) {
+        (portl_proto::tcp_v1::ALPN_TCP_V1, None) | (delta::ALPN, Some(_)) => {
+            let body = recv
+                .read_frame::<TcpReqBody>(MAX_TCP_REQ_BYTES)
+                .await?
+                .context("missing tcp request")?;
+            serve_connect(session, send, recv, preamble, body, history).await
         }
-        value if value == String::from_utf8_lossy(portl_proto::tcp_v2::ALPN_TCP_V2) => {
+        (portl_proto::tcp_v2::ALPN_TCP_V2, None) => {
             serve_v2(connection, session, send, recv, preamble).await
         }
         _ => bail!("invalid tcp preamble"),
     }
-}
-
-async fn serve_v1_connect(
-    session: Session,
-    send: SendStream,
-    mut recv: BufferedRecv,
-    preamble: portl_proto::wire::StreamPreamble,
-) -> Result<()> {
-    let body = recv
-        .read_frame::<TcpReqBody>(MAX_TCP_REQ_BYTES)
-        .await?
-        .context("missing tcp request")?;
-    serve_connect(session, send, recv, preamble, body.host, body.port).await
 }
 
 async fn serve_v2(
@@ -71,7 +63,8 @@ async fn serve_v2(
     let req = portl_proto::tcp_v2::TcpReqV2::new(preamble, tail);
     match req.op {
         portl_proto::tcp_v2::TcpOp::Connect { host, port } => {
-            serve_connect(session, send, recv, req.preamble, host, port).await
+            let body = TcpReqBody { host, port };
+            serve_connect(session, send, recv, req.preamble, body, None).await
         }
         portl_proto::tcp_v2::TcpOp::Listen {
             bind_host,
@@ -95,14 +88,14 @@ async fn serve_connect(
     mut send: SendStream,
     recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
-    host: String,
-    port: u16,
+    body: TcpReqBody,
+    history: Option<History>,
 ) -> Result<()> {
     stream_priority::apply(&send, stream_priority::forward());
     let req = portl_proto::tcp_v1::TcpReq {
         preamble,
-        host,
-        port,
+        host: body.host,
+        port: body.port,
     };
 
     if let Err(error) = tcp_permits(&session.caps, &req) {
@@ -110,6 +103,23 @@ async fn serve_connect(
         send.finish().context("finish rejected tcp ack")?;
         return Ok(());
     }
+
+    // Never queue an open behind another stream or dial before admission.
+    let _permit = if history.is_some() {
+        let Ok(permit) = DELTA_STREAMS.try_acquire() else {
+            write_ack(
+                &mut send,
+                false,
+                Some("delta stream limit reached".to_owned()),
+            )
+            .await?;
+            send.finish().context("finish busy tcp ack")?;
+            return Ok(());
+        };
+        Some(permit)
+    } else {
+        None
+    };
 
     let tcp = match TcpStream::connect((req.host.as_str(), req.port)).await {
         Ok(tcp) => tcp,
@@ -122,7 +132,10 @@ async fn serve_connect(
 
     audit::tcp_connect(&session, &req.host, req.port);
     write_ack(&mut send, true, None).await?;
-    let result = copy_bidirectional_tcp(tcp, send, recv).await;
+    let result = match history {
+        Some(history) => delta::agent(tcp, send, recv, history, &req.host, req.port).await,
+        None => copy_bidirectional_tcp(tcp, send, recv).await,
+    };
     audit::tcp_disconnect(&session, &req.host, req.port);
     result
 }

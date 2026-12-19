@@ -63,10 +63,12 @@ hkdf             = { workspace = true }
 url              = { workspace = true }
 futures-util     = { workspace = true }
 http             = { workspace = true }
+httparse         = { workspace = true }
 hyper-util       = { workspace = true }
 percent-encoding = { workspace = true }
 base64           = { workspace = true }
 zstd             = { workspace = true }
+xxhash-rust      = { workspace = true }
 
 [dev-dependencies]
 portl-core = { version = "0.16.1", path = ".", features = ["test-util"] }

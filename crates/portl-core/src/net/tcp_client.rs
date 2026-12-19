@@ -27,7 +27,20 @@ pub async fn open_tcp(
     if session.supports_alpn(ALPN_TCP_V2) {
         return open_tcp_v2_connect(connection, session, host, port).await;
     }
-    open_tcp_v1_connect(connection, session, host, port).await
+    open_tcp_v1_connect(connection, session, host, port, ALPN_TCP_V1).await
+}
+
+/// Open a delta forward only after capability discovery. Never retry a dispatched request.
+pub async fn open_delta_tcp(
+    connection: &Connection,
+    session: &PeerSession,
+    host: &str,
+    port: u16,
+) -> Result<(SendStream, BufferedRecv)> {
+    if !session.supports_alpn(crate::delta::ALPN) {
+        bail!("peer did not advertise TCP delta support");
+    }
+    open_tcp_v1_connect(connection, session, host, port, crate::delta::ALPN).await
 }
 
 async fn open_tcp_v1_connect(
@@ -35,11 +48,12 @@ async fn open_tcp_v1_connect(
     session: &PeerSession,
     host: &str,
     port: u16,
+    alpn: &[u8],
 ) -> Result<(SendStream, BufferedRecv)> {
     let req = TcpReq {
         preamble: StreamPreamble {
             peer_token: session.peer_token,
-            alpn: String::from_utf8_lossy(ALPN_TCP_V1).into_owned(),
+            alpn: String::from_utf8_lossy(alpn).into_owned(),
         },
         host: host.to_owned(),
         port,

@@ -351,6 +351,46 @@ because child presence bits must stay within the parent's presence bits.
 Wildcard listen rules only permit loopback bind hosts (`localhost`,
 `127.0.0.1`, `::1`); explicit host rules are required for non-loopback binds.
 
+### 4.4 `portl/tcp-delta/v1`
+
+This is an opt-in upload protocol for local TCP forwards. The client opens
+it only if `portl/meta/v1` `Info.supported_alpns` advertises it. Without that
+advertisement or permission to query `Info`, the client opens an ordinary
+`portl/tcp/v1` stream instead. Delta uses the same authenticated
+`TcpReq`/`TcpAck` handshake and destination checks as `tcp/v1`. After the
+handshake, only the client-to-agent direction uses delta records; the
+agent-to-client direction carries ordinary, unframed TCP bytes.
+
+Portl can compress complete HTTP/1.1 JSON POST bodies with an unambiguous
+`Content-Length` and no transfer encoding, non-identity content encoding,
+or `Expect` header. It passes unsupported, oversized, ambiguous, or stalled
+traffic through uncompressed. It can also compress complete unfragmented
+masked text frames after a cleartext WebSocket GET upgrade with
+`Connection: Upgrade`, a `Sec-WebSocket-Key`, version 13, and no extensions.
+Other WebSocket frames pass through unchanged. TLS remains opaque.
+
+HTTP history reuse requires a supported inference endpoint (such as
+`/v1/responses` or `/v1/chat/completions`), a bearer token or API key, and an
+explicit `X-Session-Id`. The history is scoped to the destination,
+credentials, and session on the current authenticated connection, and is
+not kept across reconnects. Without a reliable match, uploads can still
+be compressed independently. WebSocket history is separate and stays on
+its own stream.
+
+Header blocks are limited to 32 KiB for inspection, and eligible request
+bodies and WebSocket text payloads are limited to 2 MiB. HTTP history is
+bounded to eight anchors per connection, each with at most 256 KiB of
+response body tail. Portl observes that tail as the reply flows, without
+delaying delivery. Only complete, eligible successful HTTP replies can
+seed reuse, including identity-encoded chunked SSE replies; headers, chunk
+framing, and trailers are not used as history.
+
+The agent validates and reconstructs a complete compressed upload before
+writing it to the destination. If decoding fails, the stream fails; Portl
+does not switch protocols or replay the request. Earlier writes on the
+stream may already have reached the service, so an automatic retry could
+repeat a side effect.
+
 ## 5. `portl/udp/v1` — UDP port forward
 
 One **control stream** to set up the session, then **QUIC datagrams** for
@@ -611,6 +651,7 @@ not support every ALPN. If/when that happens, the full
 | `portl/shell/v1` | ✓ (many) | — | yes | PTY latency matters; multi-stream |
 | `portl/tcp/v1` | ✓ | — | no | one stream per forwarded conn |
 | `portl/tcp/v2` | ✓ | — | no | connect plus reverse TCP listen/accepted streams |
+| `portl/tcp-delta/v1` | ✓ | — | no | opt-in upload compression for local forwards |
 | `portl/udp/v1` | ✓ control | ✓ data | often | needs datagrams |
 | `portl/fs/v1` | ✓ | — | no | v0.2; deferred |
 | `portl/vpn/v1` | ✓ control | ✓ data | depends | needs datagrams |

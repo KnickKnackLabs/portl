@@ -1,0 +1,317 @@
+//! Request-body codec compatible with OMP's `delta-tunnel-frame.ts` (19.8.2).
+
+use std::borrow::Cow;
+use std::io::Cursor;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use bytes::Bytes;
+use xxhash_rust::xxh64::xxh64;
+use zstd::zstd_safe::{self, CCtx, CParameter, DCtx, DParameter};
+
+use super::{MAX_BODY, MAX_REPLY};
+
+const MAX_PAYLOAD: usize = MAX_BODY + 65_536;
+const WINDOW_LOG: u32 = 26;
+
+#[derive(Clone)]
+pub struct Anchor {
+    pub seq: u64,
+    pub body: Bytes,
+    pub reply: Bytes,
+}
+
+#[derive(Clone)]
+pub struct Encoded {
+    pub base: u64,
+    pub keep: u32,
+    pub len: u32,
+    pub sum: u64,
+    pub payload: Bytes,
+}
+
+impl Anchor {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.seq != 0, "invalid delta base");
+        ensure!(self.body.len() <= MAX_BODY, "delta base too large");
+        ensure!(self.reply.len() <= MAX_REPLY, "delta reply too large");
+        Ok(())
+    }
+
+    fn dictionary(&self, keep: usize) -> Cow<'_, [u8]> {
+        let rest = &self.body[keep..];
+        if self.reply.is_empty() {
+            Cow::Borrowed(rest)
+        } else if rest.is_empty() {
+            Cow::Borrowed(&self.reply)
+        } else {
+            Cow::Owned([rest, self.reply.as_ref()].concat())
+        }
+    }
+}
+
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut offset = 0;
+    while offset < limit {
+        let end = (offset + 65_536).min(limit);
+        if a[offset..end] != b[offset..end] {
+            break;
+        }
+        offset = end;
+    }
+    while offset < limit && a[offset] == b[offset] {
+        offset += 1;
+    }
+    offset
+}
+
+fn checked(result: zstd_safe::SafeResult) -> Result<usize> {
+    result.map_err(|code| anyhow!("delta zstd: {}", zstd_safe::get_error_name(code)))
+}
+
+pub fn encode(body: &[u8], anchor: Option<&Anchor>) -> Result<Encoded> {
+    ensure!(body.len() <= MAX_BODY, "delta body too large");
+    let (base, keep) = if let Some(anchor) = anchor {
+        anchor.validate()?;
+        (anchor.seq, common_prefix(&anchor.body, body))
+    } else {
+        (0, 0)
+    };
+    let suffix = &body[keep..];
+    let dictionary = anchor
+        .filter(|_| !suffix.is_empty())
+        .map(|a| a.dictionary(keep))
+        .unwrap_or_default();
+    let mut encoder = CCtx::try_create().context("delta encoder unavailable")?;
+    checked(encoder.set_parameter(CParameter::CompressionLevel(3)))?;
+    checked(encoder.set_parameter(CParameter::ChecksumFlag(true)))?;
+    checked(encoder.set_parameter(CParameter::WindowLog(WINDOW_LOG)))?;
+    if !dictionary.is_empty() {
+        let log = dictionary.len().next_power_of_two().ilog2().clamp(17, 23);
+        checked(encoder.set_parameter(CParameter::HashLog(log)))?;
+        checked(encoder.set_parameter(CParameter::ChainLog(log)))?;
+        // ref_prefix treats arbitrary bytes as raw history even when they start
+        // with zstd's trained-dictionary magic. load_dictionary auto-detects it.
+        checked(encoder.ref_prefix(&dictionary))?;
+    }
+    let mut payload = Vec::with_capacity(zstd_safe::compress_bound(suffix.len()));
+    checked(encoder.compress2(&mut payload, suffix))?;
+    ensure!(payload.len() <= MAX_PAYLOAD, "delta payload too large");
+    Ok(Encoded {
+        base,
+        keep: keep.try_into()?,
+        len: body.len().try_into()?,
+        sum: xxh64(body, 0),
+        payload: payload.into(),
+    })
+}
+
+fn validate_frame(payload: &[u8], expected: usize) -> Result<()> {
+    ensure!(payload.len() <= MAX_PAYLOAD, "delta payload too large");
+    ensure!(
+        payload.len() >= 6 && payload.starts_with(&zstd_safe::MAGICNUMBER.to_le_bytes()),
+        "invalid delta frame"
+    );
+    let descriptor = payload[4];
+    ensure!(descriptor & 4 != 0, "missing delta frame checksum");
+    // WindowLogMax alone only limits the streaming decoder's allocations.
+    // For a single segment the window is the content size. Otherwise the
+    // descriptor encodes (log2(window) - 10) in its high five bits and an
+    // additional fractional part in the low three (RFC 8878 §3.1.1.1.2).
+    if descriptor & 0x20 == 0 {
+        ensure!(
+            u32::from(payload[5]) <= (WINDOW_LOG - 10) << 3,
+            "delta window too large"
+        );
+    }
+    if let Some(size) = zstd_safe::get_frame_content_size(payload)
+        .map_err(|_| anyhow!("invalid delta frame size"))?
+    {
+        ensure!(size == expected as u64, "delta frame size mismatch");
+    }
+    ensure!(
+        checked(zstd_safe::find_frame_compressed_size(payload))? == payload.len(),
+        "trailing delta bytes"
+    );
+    Ok(())
+}
+
+pub fn decode(encoded: &Encoded, anchor: Option<&Anchor>) -> Result<Bytes> {
+    let len = encoded.len as usize;
+    let keep = encoded.keep as usize;
+    ensure!(len <= MAX_BODY, "delta body too large");
+    ensure!(keep <= len, "delta prefix exceeds body");
+    let anchor = if encoded.base == 0 {
+        ensure!(keep == 0, "delta prefix without base");
+        None
+    } else {
+        let anchor = anchor
+            .filter(|a| a.seq == encoded.base)
+            .context("unknown delta base")?;
+        anchor.validate()?;
+        ensure!(keep <= anchor.body.len(), "delta prefix exceeds base");
+        Some(anchor)
+    };
+    let expected = len - keep;
+    validate_frame(&encoded.payload, expected)?;
+    let dictionary = anchor
+        .filter(|_| expected != 0)
+        .map(|a| a.dictionary(keep))
+        .unwrap_or_default();
+    let mut decoder = DCtx::try_create().context("delta decoder unavailable")?;
+    checked(decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG)))?;
+    if !dictionary.is_empty() {
+        checked(decoder.ref_prefix(&dictionary))?;
+    }
+    let body = if expected == 0 {
+        // Even an unchanged or shortened request must carry a valid empty frame.
+        checked(decoder.decompress(&mut [], &encoded.payload))?;
+        anchor.map_or_else(Bytes::new, |a| a.body.slice(..keep))
+    } else {
+        let mut output = Cursor::new(Vec::with_capacity(len));
+        if let Some(anchor) = anchor {
+            output.get_mut().extend_from_slice(&anchor.body[..keep]);
+            output.set_position(u64::from(encoded.keep));
+        }
+        let written = checked(decoder.decompress(&mut output, &encoded.payload))?;
+        ensure!(written == expected, "delta decoded size mismatch");
+        Bytes::from(output.into_inner())
+    };
+    ensure!(xxh64(&body, 0) == encoded.sum, "delta checksum mismatch");
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anchor(body: impl Into<Bytes>) -> Anchor {
+        Anchor {
+            seq: 42,
+            body: body.into(),
+            reply: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn independent_frame_ignores_unrelated_history() -> Result<()> {
+        let mut unrelated = anchor("other");
+        unrelated.seq = 0;
+        let mut frame = encode(b"abc", None)?;
+        assert_eq!(frame.sum, 0x44bc_2cf5_ad77_0999);
+        assert_eq!(decode(&frame, Some(&unrelated))?, "abc");
+        frame.keep = 1;
+        assert!(decode(&frame, Some(&unrelated)).is_err());
+        assert!(encode(b"abc", Some(&unrelated)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn raw_history_includes_unkept_body_then_reply() -> Result<()> {
+        let prefix = vec![b'a'; 65_539];
+        let rest: Vec<_> = (0..8192_u32).flat_map(u32::to_le_bytes).collect();
+        let reply: Vec<_> = (8192..16384_u32).flat_map(u32::to_le_bytes).collect();
+        let magic = zstd_safe::MAGIC_DICTIONARY.to_le_bytes();
+        let mut base = anchor([prefix.as_slice(), &magic, &rest].concat());
+        base.reply = reply.into();
+        let body = [prefix.as_slice(), b"!", &rest, &base.reply].concat();
+        let frame = encode(&body, Some(&base))?;
+        assert_eq!(frame.keep as usize, prefix.len());
+        assert_eq!(decode(&frame, Some(&base))?, body);
+        let mut missing_reply = base.clone();
+        missing_reply.reply = Bytes::new();
+        assert!(decode(&frame, Some(&missing_reply)).is_err());
+        base.body = prefix.into();
+        assert!(decode(&frame, Some(&base)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_suffix_still_checks_frame_and_full_body() -> Result<()> {
+        let base = anchor("previous");
+        for body in [b"previous".as_slice(), b"prev", b""] {
+            let mut frame = encode(body, Some(&base))?;
+            assert_eq!(frame.keep, frame.len);
+            assert_eq!(decode(&frame, Some(&base))?, body);
+            frame.sum ^= 1;
+            assert!(decode(&frame, Some(&base)).is_err());
+            frame.sum ^= 1;
+            let mut corrupted = frame.payload.to_vec();
+            *corrupted.last_mut().unwrap() ^= 1;
+            frame.payload = corrupted.into();
+            assert!(decode(&frame, Some(&base)).is_err());
+            frame.payload = encode(b"extra", None)?.payload;
+            assert!(decode(&frame, Some(&base)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_one_complete_non_skippable_frame() -> Result<()> {
+        let mut frame = encode(b"", None)?;
+        let original = frame.payload;
+        for payload in [
+            Vec::new(),
+            original[..original.len() - 1].to_vec(),
+            [original.as_ref(), b"x"].concat(),
+            [original.as_ref(), &original].concat(),
+            [zstd_safe::MAGIC_SKIPPABLE_START.to_le_bytes(), [0; 4]].concat(),
+            zstd::bulk::compress(b"", 3)?,
+        ] {
+            frame.payload = payload.into();
+            assert!(decode(&frame, None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_window_even_when_frame_omits_content_size() -> Result<()> {
+        let mut frame = encode(b"", None)?;
+        // Non-single-segment frame, checksum, no content size, final empty block.
+        let mut payload = zstd_safe::MAGICNUMBER.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[4, 0x80, 1, 0, 0]);
+        payload.extend_from_slice(&frame.sum.to_le_bytes()[..4]);
+        frame.payload = Bytes::copy_from_slice(&payload);
+        assert!(decode(&frame, None)?.is_empty());
+        payload[5] += 1;
+        frame.payload = payload.into();
+        assert!(decode(&frame, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_stale_bases_and_inconsistent_lengths() -> Result<()> {
+        let mut base = anchor("abc");
+        let mut frame = encode(b"abcdef", Some(&base))?;
+        assert!(decode(&frame, None).is_err());
+        base.seq += 1;
+        assert!(decode(&frame, Some(&base)).is_err());
+        base.seq -= 1;
+        frame.keep = 4;
+        assert!(decode(&frame, Some(&base)).is_err());
+        frame.keep = 3;
+        for len in [2, 5, 7, u32::MAX] {
+            frame.len = len;
+            assert!(decode(&frame, Some(&base)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_body_payload_and_history_limits() -> Result<()> {
+        let mut base = anchor(vec![0; MAX_BODY + 1]);
+        assert!(encode(&base.body, None).is_err());
+        let mut frame = encode(b"x", None)?;
+        frame.base = base.seq;
+        assert!(encode(b"x", Some(&base)).is_err());
+        assert!(decode(&frame, Some(&base)).is_err());
+        base.body = Bytes::new();
+        base.reply = vec![0; MAX_REPLY + 1].into();
+        assert!(encode(b"x", Some(&base)).is_err());
+        assert!(decode(&frame, Some(&base)).is_err());
+        frame.base = 0;
+        frame.payload = vec![0; MAX_PAYLOAD + 1].into();
+        assert!(decode(&frame, None).is_err());
+        Ok(())
+    }
+}

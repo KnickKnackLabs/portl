@@ -84,6 +84,7 @@ fn supported_alpns(mode: &crate::AgentMode) -> Vec<String> {
     ];
     if matches!(mode, crate::AgentMode::Listener) {
         alpns.push(String::from_utf8_lossy(portl_proto::tcp_v2::ALPN_TCP_V2).into());
+        alpns.push(String::from_utf8_lossy(portl_core::delta::ALPN).into());
     }
     alpns
 }
@@ -246,4 +247,22 @@ fn hostname() -> String {
                 .filter(|value| !value.is_empty())
         })
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supported_alpns;
+    use crate::AgentMode;
+
+    #[test]
+    fn only_listeners_advertise_tcp_delta() {
+        let gateway = AgentMode::Gateway {
+            upstream_url: "http://slicer.test:8080".to_owned(),
+            upstream_host: "slicer.test".to_owned(),
+            upstream_port: 8080,
+        };
+        let delta = String::from_utf8_lossy(portl_core::delta::ALPN).into_owned();
+        assert!(supported_alpns(&AgentMode::Listener).contains(&delta));
+        assert!(!supported_alpns(&gateway).contains(&delta));
+    }
 }

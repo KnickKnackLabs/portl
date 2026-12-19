@@ -4245,6 +4245,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "http",
+ "httparse",
  "hyper-util",
  "iroh",
  "iroh-base",
@@ -4271,6 +4272,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "xxhash-rust",
  "zeroize",
  "zstd",
 ]
@@ -7326,6 +7328,12 @@ checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"
