@@ -1,7 +1,5 @@
 use std::ops::ControlFlow;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use libc::{RTAX_DST, RTAX_IFP};
 use n0_error::stack_error;
 use n0_future::{
     task::AbortOnDropHandle,
@@ -11,11 +9,11 @@ use tokio::sync::mpsc;
 use tracing::{trace, warn};
 
 use super::actor::NetworkMessage;
-#[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
-use crate::interfaces::bsd::{RTAX_DST, RTAX_IFP};
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+use crate::interfaces::bsd::RTM_GET2;
 use crate::{
     interfaces::{
-        bsd::{WireMessage, parse_rib},
+        bsd::{RTAX_DST, RTAX_IFP, RTM_GET, RTM_MISS, WireMessage, parse_rib},
         is_interesting_interface,
     },
     ip::is_link_local,
@@ -178,11 +176,11 @@ pub(super) fn is_interesting_message(msg: &WireMessage) -> bool {
             // rescans. RTM_MISS can also be emitted often on dual-stack hosts
             // with no IPv6 connectivity.
             let ty = msg.r#type as libc::c_int;
-            if matches!(ty, libc::RTM_GET | libc::RTM_MISS) {
+            if matches!(ty, RTM_GET | RTM_MISS) {
                 return false;
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if ty == libc::RTM_GET2 {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            if ty == RTM_GET2 {
                 return false;
             }
 
@@ -204,23 +202,27 @@ pub(super) fn is_interesting_message(msg: &WireMessage) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     #[test]
     fn route_queries_do_not_trigger_changes() {
-        let mut message = vec![0u8; std::mem::size_of::<libc::rt_msghdr>()];
+        use crate::interfaces::bsd::{RTM_ADD, RTM_CHANGE, RTM_DELETE, RTM_VERSION};
+
+        // Size of both Darwin route headers (rt_msghdr and rt_msghdr2).
+        let mut message = [0u8; 0x5c];
         let length = message.len() as u16;
         message[..2].copy_from_slice(&length.to_ne_bytes());
-        message[2] = libc::RTM_VERSION as u8;
+        message[2] = RTM_VERSION as u8;
 
         for (message_type, expected) in [
-            (libc::RTM_GET, false),
-            (libc::RTM_MISS, false),
-            (libc::RTM_ADD, true),
-            (libc::RTM_DELETE, true),
-            (libc::RTM_CHANGE, true),
+            (RTM_GET, false),
+            (RTM_GET2, false),
+            (RTM_MISS, false),
+            (RTM_ADD, true),
+            (RTM_DELETE, true),
+            (RTM_CHANGE, true),
         ] {
             message[3] = message_type as u8;
-            let messages = parse_rib(libc::NET_RT_IFLIST, &message).expect("route message");
+            let messages = parse_rib(libc::NET_RT_DUMP, &message).expect("route message");
             assert_eq!(messages.len(), 1);
             assert_eq!(
                 contains_interesting_message(&messages),

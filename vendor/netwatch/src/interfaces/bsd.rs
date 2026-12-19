@@ -8,11 +8,9 @@ use std::{
     sync::LazyLock,
 };
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+use libc::NET_RT_DUMP;
 use libc::{AF_INET, AF_INET6, AF_LINK, AF_ROUTE, AF_UNSPEC, CTL_NET, c_int, uintptr_t};
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use libc::{
-    NET_RT_DUMP, RTA_IFP, RTAX_BRD, RTAX_DST, RTAX_GATEWAY, RTAX_MAX, RTAX_NETMASK, RTF_GATEWAY,
-};
 use n0_error::{e, ensure, stack_error};
 use tracing::warn;
 
@@ -32,11 +30,15 @@ mod openbsd;
 #[cfg(target_os = "openbsd")]
 pub(crate) use self::openbsd::*;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod macos;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use self::macos::*;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub(crate) use self::macos::*;
 
+#[allow(
+    clippy::unused_async,
+    reason = "same signature as `default_route` on every other platform"
+)]
 pub async fn default_route() -> Option<DefaultRouteDetails> {
     let idx = default_route_interface_index()?;
     let interfaces = netdev::get_interfaces();
@@ -117,8 +119,8 @@ fn is_default_gateway(rm: &RouteMessage) -> bool {
         return false;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if rm.flags & libc::RTF_IFSCOPE as u32 != 0 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    if rm.flags & RTF_IFSCOPE as u32 != 0 {
         return false;
     }
 
@@ -181,7 +183,7 @@ fn parse_routing_table(rib: &[u8]) -> Option<Vec<RouteMessage>> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios",))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos",))]
 fn fetch_routing_table() -> Option<Vec<u8>> {
     const NET_RT_DUMP2: i32 = 7;
     match fetch_rib(libc::AF_UNSPEC, NET_RT_DUMP2, 0) {
@@ -193,7 +195,7 @@ fn fetch_routing_table() -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios",))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos",))]
 fn parse_routing_table(rib: &[u8]) -> Option<Vec<RouteMessage>> {
     match parse_rib(libc::NET_RT_IFLIST2, rib) {
         Ok(res) => {
@@ -213,14 +215,11 @@ fn parse_routing_table(rib: &[u8]) -> Option<Vec<RouteMessage>> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 const fn is_valid_rib_type(typ: RIBType) -> bool {
     const NET_RT_STAT: RIBType = 4;
     const NET_RT_TRASH: RIBType = 5;
-    if typ == NET_RT_STAT || typ == NET_RT_TRASH {
-        return false;
-    }
-    true
+    !matches!(typ, NET_RT_STAT | NET_RT_TRASH)
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
@@ -283,7 +282,8 @@ impl WireFormat {
                 target_os = "freebsd",
                 target_os = "netbsd",
                 target_os = "macos",
-                target_os = "ios"
+                target_os = "ios",
+                target_os = "tvos"
             ))]
             MessageType::Route => {
                 ensure!(data.len() >= self.body_off, RouteError::MessageTooShort);
@@ -516,6 +516,7 @@ pub fn parse_rib(typ: RIBType, data: &[u8]) -> Result<Vec<WireMessage>, RouteErr
 /// For the manipulation of routing information, the route message must
 /// contain appropriate fields that include:
 ///
+/// ```text
 ///  Version       = <must be specified>
 ///  Type          = <must be specified>
 ///  Flags         = <must be specified>
@@ -523,6 +524,7 @@ pub fn parse_rib(typ: RIBType, data: &[u8]) -> Result<Vec<WireMessage>, RouteErr
 ///  ID            = <must be specified>
 ///  Seq           = <must be specified>
 ///  Addrs         = <must be specified>
+/// ```
 #[derive(Debug)]
 pub struct RouteMessage {
     /// message version
@@ -888,14 +890,14 @@ fn parse_kernel_inet_addr(af: i32, b: &[u8]) -> Result<(i32, Addr), RouteError> 
     //   the routing message boundary
     let mut l = b[0] as usize;
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     {
         // On Darwin, an address in the kernel form is also used as a message filler.
         if l == 0 || b.len() > roundup(l) {
             l = roundup(l)
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     {
         l = roundup(l);
     }
@@ -1042,7 +1044,7 @@ mod tests {
         buf[2] = wrong_version;
         buf[3] = 0; // arbitrary type
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let rib_type = libc::NET_RT_IFLIST2;
         #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
         let rib_type = libc::NET_RT_IFLIST;
@@ -1077,9 +1079,6 @@ mod tests {
     #[test]
     #[cfg(target_endian = "little")]
     fn test_parse_addrs() {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        use libc::{RTA_BRD, RTA_DST, RTA_GATEWAY, RTA_IFA, RTA_IFP, RTA_NETMASK};
-
         let parse_addrs_little_endian_tests = [
             ParseAddrsTest {
                 attrs: RTA_DST | RTA_GATEWAY | RTA_NETMASK | RTA_BRD,

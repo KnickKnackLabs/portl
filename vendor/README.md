@@ -1,11 +1,11 @@
 # Vendored crate forks
 
-Published crates with local fixes, wired in through `[patch.crates-io]` in the root `Cargo.toml`. The workspace excludes this directory. Each tree is the crates.io release plus `patches/<crate>.patch`; drop a fork once upstream ships its fix.
+Published crates with local fixes, wired in through `[patch.crates-io]` in the root `Cargo.toml`. The workspace excludes this directory. Each tree is the crates.io release plus `patches/<crate>.patch`; drop a fork once upstream ships its fix. Keep `netwatch/LICENSE-APACHE` and `netwatch/LICENSE-MIT` when refreshing: the 0.20.3 archive omits them.
 
 | crate | upstream | fix | remove when |
 |---|---|---|---|
-| `netdev` 0.46.2 | [shellrow/netdev](https://github.com/shellrow/netdev) @ `3397811` | Darwin: take the interface index from the AF_LINK entry instead of `if_nametoindex` (a full `getifaddrs`) for every address | a release that has the fix and that netwatch accepts |
-| `netwatch` 0.19.3 | [n0-computer/net-tools](https://github.com/n0-computer/net-tools) `netwatch/` @ `0030e57` | BSD/Darwin route monitor ignores `RTM_GET`/`RTM_GET2` lookups, so other processes' `route get` no longer triggers full rescans | a release with the fix that iroh accepts |
+| `netdev` 0.48.1 | [shellrow/netdev](https://github.com/shellrow/netdev) @ `df195cc` | Darwin: take the interface index from the AF_LINK entry instead of `if_nametoindex` (a full `getifaddrs`) for every address | a release that has the fix and that netwatch accepts |
+| `netwatch` 0.20.3 | [n0-computer/net-tools](https://github.com/n0-computer/net-tools) `netwatch/` @ `900a2e6` | BSD/Darwin route monitor ignores `RTM_GET`/`RTM_GET2` lookups, so other processes' `route get` no longer triggers full rescans | a release with the fix that iroh accepts |
 
 Both `src/lib.rs` files also carry `#![allow(warnings)]`. Path dependencies skip Cargo's `--cap-lints allow`, so CI's `-D warnings` would otherwise fail on upstream warnings.
 
