@@ -6,8 +6,11 @@
 //! A raw reset discards the unfinished frame. No block may straddle records, and
 //! no header, trailer or other out-of-scope byte enters the compression history.
 
+use std::io;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::BufMut;
+use iroh::endpoint::ReadError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_flush;
 use zstd::zstd_safe::{
@@ -36,7 +39,7 @@ fn checked(result: zstd_safe::SafeResult) -> Result<usize> {
 }
 
 // A peer's transport error can contain its application-supplied close reason.
-fn transport<T>(result: std::io::Result<T>) -> Result<T> {
+fn transport<T>(result: io::Result<T>) -> Result<T> {
     result.map_err(|error| anyhow!("delta reply I/O: {:?}", error.kind()))
 }
 
@@ -336,6 +339,37 @@ impl Decoder {
     }
 }
 
+/// Transport failures reading a v3 reply, without peer-supplied codes or reasons.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplyReadError {
+    #[error("QUIC reply stream reset")]
+    Reset,
+    #[error("QUIC reply stream closed")]
+    Closed,
+}
+
+fn reply_read<T>(result: io::Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        let source = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<ReadError>());
+        match (source, error.kind()) {
+            (Some(ReadError::Reset(_)), _) | (None, io::ErrorKind::ConnectionReset) => {
+                ReplyReadError::Reset.into()
+            }
+            // FIN before a complete record and end marker violates the framing.
+            (None, io::ErrorKind::UnexpectedEof) => anyhow!("truncated delta reply"),
+            _ => ReplyReadError::Closed.into(),
+        }
+    })
+}
+
+fn reply_write(result: io::Result<()>) -> Result<()> {
+    result
+        .map_err(|error| io::Error::from(error.kind()))
+        .context("write TCP response")
+}
+
 pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut reader: R,
     writer: &mut W,
@@ -345,10 +379,10 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut decoder = Decoder::default();
     let mut scratch = vec![0; max_payload()];
     loop {
-        let word = transport(reader.read_u16().await)?;
+        let word = reply_read(reader.read_u16().await)?;
         if word == 0 {
             ensure!(
-                transport(reader.read(&mut [0]).await)? == 0,
+                reply_read(reader.read(&mut [0]).await)? == 0,
                 "data after reply end"
             );
             report.framed += 2;
@@ -366,11 +400,11 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 // Never wait for the rest of a raw record before forwarding them.
                 let mut left = len;
                 while left != 0 {
-                    let n = transport(reader.read(&mut scratch[..left]).await)?;
+                    let n = reply_read(reader.read(&mut scratch[..left]).await)?;
                     ensure!(n != 0, "truncated literal reply");
                     let bytes = &scratch[..n];
                     exchange.observe(bytes);
-                    transport(writer.write_all(bytes).await)?;
+                    reply_write(writer.write_all(bytes).await)?;
                     left -= n;
                     tokio::task::consume_budget().await;
                 }
@@ -381,16 +415,16 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     (1..=scratch.len()).contains(&len),
                     "invalid compressed reply length"
                 );
-                let plain_len = usize::from(transport(reader.read_u16().await)?);
+                let plain_len = usize::from(reply_read(reader.read_u16().await)?);
                 ensure!(
                     (1..=LIMIT).contains(&plain_len),
                     "invalid plain reply length"
                 );
                 let payload = &mut scratch[..len];
-                transport(reader.read_exact(payload).await)?;
+                reply_read(reader.read_exact(payload).await)?;
                 let bytes = decoder.unpack(payload, plain_len)?;
                 exchange.observe(bytes);
-                transport(writer.write_all(bytes).await)?;
+                reply_write(writer.write_all(bytes).await)?;
                 report.record(plain_len, len + 4, true);
                 tokio::task::consume_budget().await;
             }

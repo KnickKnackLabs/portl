@@ -26,6 +26,7 @@ mod response;
 mod stream_replay;
 mod upload;
 
+pub use download::ReplyReadError;
 use history::Exchange;
 pub use history::History;
 

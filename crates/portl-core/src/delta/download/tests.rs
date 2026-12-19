@@ -4,9 +4,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use iroh::endpoint::ReadError;
 use proptest::{prelude::*, test_runner::RngSeed};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -16,7 +17,7 @@ use super::super::{
     record,
     response::{Kind, Span},
 };
-use super::{Decoder, Encoder, LIMIT, Report, decode, encode};
+use super::{Decoder, Encoder, LIMIT, ReplyReadError, Report, decode, encode};
 
 const WATCHDOG: Duration = Duration::from_secs(3);
 const END: [u8; 2] = [0, 0];
@@ -592,6 +593,81 @@ async fn unsupported_or_malformed_responses_remain_opaque_at_the_download_bounda
     Ok(())
 }
 
+struct FailedIo(fn() -> io::Error);
+
+impl AsyncRead for FailedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err((self.0)()))
+    }
+}
+
+impl AsyncWrite for FailedIo {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err((self.0)()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        unreachable!()
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn reply_read_failures_keep_only_the_transport_class() {
+    for prefix in [
+        b"".as_slice(),
+        b"\0\x02x",
+        b"\x80\x04",
+        b"\x80\x04\0\x02x",
+        &END,
+    ] {
+        let reset = FailedIo(|| io::Error::other(ReadError::Reset(731_529_u32.into())));
+        let error = decode(prefix.chain(reset), &mut Vec::new(), &exchange())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ReplyReadError>(),
+            Some(ReplyReadError::Reset)
+        ));
+        assert!(!error.is::<io::Error>());
+        assert!(!format!("{error:#} {error:?}").contains("731529"));
+    }
+
+    let closed = FailedIo(|| io::Error::other("private close reason"));
+    let error = decode(closed, &mut Vec::new(), &exchange())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ReplyReadError>(),
+        Some(ReplyReadError::Closed)
+    ));
+    assert!(!error.is::<io::Error>());
+    assert!(!format!("{error:#} {error:?}").contains("private close reason"));
+}
+
+#[tokio::test]
+async fn raw_and_compressed_reply_writes_keep_only_the_local_error_kind() -> Result<()> {
+    let body = event();
+    let compressed = compressed_record(&compressed_payload(&body)?, body.len());
+    for wire in [b"\0\x03raw".as_slice(), &compressed] {
+        let mut writer = FailedIo(|| io::Error::new(io::ErrorKind::BrokenPipe, "private detail"));
+        let error = decode(wire, &mut writer, &exchange()).await.unwrap_err();
+        let local = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(local.kind(), io::ErrorKind::BrokenPipe);
+        assert!(local.get_ref().is_none());
+        assert!(!error.is::<ReplyReadError>());
+        assert!(!format!("{error:#} {error:?}").contains("private detail"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_truncation_rejects_without_discarding_raw_prefix_or_dispatching_unchecked_compression()
 -> Result<()> {
@@ -601,11 +677,11 @@ async fn every_truncation_rejects_without_discarding_raw_prefix_or_dispatching_u
     let wire = [raw.as_slice(), &compressed, &END].concat();
     for cut in 0..wire.len() {
         let mut output = Vec::new();
-        assert!(
-            decode(&wire[..cut], &mut output, &exchange())
-                .await
-                .is_err()
-        );
+        let error = decode(&wire[..cut], &mut output, &exchange())
+            .await
+            .unwrap_err();
+        assert!(!error.is::<ReplyReadError>());
+        assert!(!error.is::<io::Error>());
         let raw_count = cut.saturating_sub(2).min(4);
         if cut >= raw.len() + compressed.len() {
             assert_eq!(&output[..4], &raw[2..]);

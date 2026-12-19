@@ -720,6 +720,12 @@ fn delta_error_reason(error: &anyhow::Error, phase: &str) -> &'static str {
     if error.is::<TcpRequestRejected>() {
         return "rejected";
     }
+    if let Some(error) = error.downcast_ref::<delta::ReplyReadError>() {
+        return match error {
+            delta::ReplyReadError::Reset => "quic_reset",
+            delta::ReplyReadError::Closed => "quic_closed",
+        };
+    }
     match (
         stream_error::<ReadError>(error),
         stream_error::<WriteError>(error),
@@ -1710,6 +1716,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v3_reply_reset_and_missing_end_have_distinct_redacted_bridge_reasons() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const RESET_CODE: u32 = u32::MAX;
+        for (reset, reason) in [(Some(RESET_CODE), "quic_reset"), (None, "protocol")] {
+            let (mut connected, server) =
+                connected_test_peer_with_handler(move |connection| async move {
+                    let (mut send, recv) = connection.accept_bi().await.unwrap();
+                    let mut recv = portl_core::io::BufferedRecv::new(recv, Vec::new());
+                    let req = recv
+                        .read_frame::<portl_proto::tcp_v1::TcpReq>(4096)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(req.preamble.alpn.as_bytes(), Version::V3.alpn());
+                    let mut ack = postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
+                        ok: true,
+                        error: None,
+                    })
+                    .unwrap();
+                    ack.push(1); // Compressed mode.
+                    send.write_all(&ack).await.unwrap();
+                    // Wait for the upload FIN to ensure the client has negotiated the bridge.
+                    recv.read_to_end(&mut Vec::new()).await.unwrap();
+                    if let Some(code) = reset {
+                        send.reset(code.into()).unwrap();
+                    } else {
+                        send.finish().unwrap(); // Clean FIN without a reply END record.
+                    }
+                    connection.closed().await;
+                })
+                .await;
+            advertise_delta(&mut connected, Version::V3);
+            let peer = super::ForwardPeer::new(&connected, 0, true);
+            let (_tx, rx) = tokio::sync::watch::channel(Some(peer));
+            let (mut client, local) = local_tcp_pair().await;
+            client.shutdown().await.unwrap();
+
+            let forward = super::forward_resilient_tcp_client(local, rx, PRIVATE_HOST, 1234, true);
+            let (result, events) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), trace_forward(forward))
+                    .await
+                    .unwrap();
+            assert!(result.is_err());
+            let fields = delta_event_fields(&events, "portl.delta.failed");
+            assert_eq!(fields["phase"], "bridge");
+            assert_eq!(fields["mode"], "delta");
+            assert_eq!(fields["version"], Version::V3.number());
+            assert_eq!(fields["reason"], reason);
+            assert!(fields.get("error").is_none());
+            assert!(!fields.to_string().contains(&RESET_CODE.to_string()));
+            assert_delta_trace_scrubbed(&events);
+            finish_connected_test_peer(connected, server).await;
+        }
+    }
+
+    #[tokio::test]
     async fn offline_delta_client_is_not_a_protocol_warning() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
         let (_client, local) = local_tcp_pair().await;
@@ -1725,7 +1788,16 @@ mod tests {
     }
 
     #[test]
-    fn embedded_quic_reset_is_not_local_io() {
+    fn bridge_error_reasons_preserve_typed_quic_errors_through_context() {
+        for (error, reason) in [
+            (delta::ReplyReadError::Reset, "quic_reset"),
+            (delta::ReplyReadError::Closed, "quic_closed"),
+        ] {
+            let error = anyhow::Error::new(error)
+                .context("read reply")
+                .context("forward TCP connection");
+            assert_eq!(super::delta_error_reason(&error, "bridge"), reason);
+        }
         let reset = std::io::Error::from(iroh::endpoint::ReadError::Reset(1u32.into()));
         let error = anyhow::Error::new(reset).context("copy remote to local");
         assert_eq!(super::delta_error_reason(&error, "bridge"), "quic_reset");
