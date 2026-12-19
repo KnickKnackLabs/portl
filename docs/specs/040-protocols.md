@@ -440,6 +440,106 @@ writing it to the destination. Setup, protocol, or forwarding failures
 do not trigger a protocol switch or replay; earlier writes may already
 have reached the service.
 
+### 4.5 `portl/tcp-delta/v3`
+
+On `/delta` listeners, the client selects the newest version it knows
+from `Info.supported_alpns`: v3 if advertised, otherwise v2 if advertised,
+otherwise ordinary TCP. It does not probe or retry with another version.
+A compatible agent advertises and serves both versions under the same
+listener-mode TCP policy. Neither version is available through gateways
+or for reverse forwarding.
+
+The client stream limit, agent admission and history limits, authenticated
+handshake, and mode byte are the same as in v2. Mode `0x00` is unframed
+TCP both ways on the same stream. With mode `0x01`, v3 adds an upload
+record and frames the download. Applications see the original TCP bytes;
+Portl does not terminate TLS, rewrite HTTP, or transcode application data.
+
+#### Upload
+
+The v2 records and upload end marker are unchanged. An additional `M`
+record is allowed only after a validated WebSocket `101` that negotiates
+`permessage-deflate` as the sole extension and includes
+`client_no_context_takeover`. It carries one complete, unfragmented,
+masked text frame with RSV1 set and a canonical payload length of
+16–256 KiB inclusive:
+
+```text
+'M' (0x4d) | head_len:u16 | seq:u64 | base:u64 | keep:u32 | len:u32
+           | sum:u64 | payload_len:u32 | guard:u64 | head | payload
+```
+
+All integers are big-endian. The fixed prefix is 47 bytes including the
+tag. `head` is the original frame header, including the mask key; its
+length is 8 or 14 bytes, depending on the payload length. `len` counts
+the unmasked, still-deflated payload bytes; `sum` is their seed-zero
+XXH64. `guard` is seed-zero XXH64 of the tag, the encoded metadata
+between the tag and `guard`, and `head`, in that order.
+
+Sequence numbers start at 1 and advance per `M` on this WebSocket only.
+`base = keep = 0` sends the entire payload as a literal seed. Otherwise,
+`base` names the preceding `M` record's sequence and `keep` copies that
+many bytes from the beginning of its unmasked payload. The record
+carries exactly `payload_len = len - keep` literal suffix bytes, which
+can be zero. The decoder validates the record before dispatch and
+reapplies the original mask, without inflating or re-deflating the
+payload. `M` keeps one anchor separate from HTTP and `W` history.
+
+After a validated upgrade with no extensions or with supported
+`permessage-deflate`, v3 can use `W` for eligible masked text frames with
+RSV1 clear. Intervening raw frames do not update the `M` anchor. Portl
+does not wait for another frame; an incomplete `M` candidate has a
+bounded 8 ms body wait, after which it passes through raw if still
+incomplete. Other extensions, unsupported frames, and opaque traffic
+pass through raw.
+
+#### Download
+
+Download compression applies only to the body of a tracked, supported
+HTTP/1 success response (statuses 200–203 or 207–299) with
+`Content-Type: text/event-stream`, no charset other than UTF-8, no
+sensitive response headers, and unambiguous `Content-Length` or HTTP/1.1
+chunked framing. It can apply even when the associated request was sent
+plain or did not qualify for history reuse. Only identity encoding is
+eligible: gzip, zstd, and other non-identity-encoded SSE pass through
+raw. HTTP headers and trailers are always raw. Ordinary chunk framing
+can be in the compressed span; a chunk extension ends eligibility at
+its first `;`. HEAD and bodiless responses, errors, and other response
+types stay raw. If ambiguity or malformed framing is detected mid-body,
+Portl stops compressing without replaying earlier bytes.
+
+After a validated cleartext WebSocket `101`, Portl can try compressing
+the opaque bytes after the handshake, including control frames. This
+also applies to a supported `permessage-deflate` upgrade: existing
+WebSocket deflate bytes are neither inflated nor re-deflated. Once at
+least 32 KiB of logical WebSocket bytes have been assessed, Portl stops
+compressing that socket if framing and compression together cost more
+bytes. Rejected, unconfirmed, or unsupported upgrades and TLS stay raw.
+
+A rolling zstd context never spans two responses or upgraded sockets.
+Portl processes at most 8 KiB per read and flushes compressed bytes on
+each read, without waiting for another event or a full response. Record
+lengths in the following table are big-endian:
+
+| Initial `u16` | Following fields | Meaning |
+| --- | --- | --- |
+| `0x0000` | none | End; must be followed by QUIC FIN |
+| `len` | `len` bytes | Raw literal, 1–8192 bytes; resets the rolling context |
+| `0x4000 \| len` | `len` bytes | In-scope literal, 1–16 bytes; preserves the context |
+| `0x8000 \| encoded_len` | `plain_len:u16`, then `encoded_len` bytes | Flushed zstd bytes; `plain_len` is 1–8192 and `encoded_len` is 1 through `ZSTD_compressBound(8192) + 6` |
+
+The two flag bits cannot both be set.
+
+Every new zstd context starts with the six-byte frame header
+`28 b5 2f fd 00 28`: a 32 KiB window, with no dictionary, content size,
+or checksum. Each compressed record contains complete zstd blocks
+from an explicit flush.
+There is no final zstd block: a raw reset or the end record discards the
+context. The decoder forwards literal bytes incrementally and validates
+a compressed record's block boundaries and exact decoded length before
+forwarding it. Missing or malformed records and bytes after the end are
+protocol errors, not a trigger to retry or replay the TCP stream.
+
 ## 5. `portl/udp/v1` — UDP port forward
 
 One **control stream** to set up the session, then **QUIC datagrams** for
@@ -701,6 +801,7 @@ not support every ALPN. If/when that happens, the full
 | `portl/tcp/v1` | ✓ | — | no | one stream per forwarded conn |
 | `portl/tcp/v2` | ✓ | — | no | connect plus reverse TCP listen/accepted streams |
 | `portl/tcp-delta/v2` | ✓ | — | no | opt-in upload compression for local forwards |
+| `portl/tcp-delta/v3` | ✓ | — | depends | opt-in compression for local forwards, including supported streaming replies |
 | `portl/udp/v1` | ✓ control | ✓ data | often | needs datagrams |
 | `portl/fs/v1` | ✓ | — | no | v0.2; deferred |
 | `portl/vpn/v1` | ✓ control | ✓ data | depends | needs datagrams |

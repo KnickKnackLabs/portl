@@ -53,6 +53,7 @@ percent-encoding = "2"
 
 # crypto
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+sha1          = "0.11"
 sha2          = "0.10"
 
 # wormhole-compatible shortcode rendezvous

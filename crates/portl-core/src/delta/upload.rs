@@ -1,5 +1,6 @@
 use std::io;
 use std::mem;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,17 +10,21 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use httparse::{Header, Request, Status};
+use sha1::{Digest as _, Sha1};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
 
-use super::{MAX_BODY, MAX_HEAD};
+use super::{MAX_BODY, MAX_HEAD, Version, response::sensitive};
 
 const PREFETCH: usize = 8 * 1024;
 const RAW_CHUNK: usize = 64 * 1024;
 // Absolute budgets, not idle timers: a slow trickle must not hold up a TCP peer.
 const PREFIX_WAIT: Duration = Duration::from_millis(100);
 const BODY_WAIT: Duration = Duration::from_millis(250);
+const MASKED_WAIT: Duration = Duration::from_millis(8);
+pub(super) const MIN_MASKED: usize = 16 * 1024;
+pub(super) const MAX_MASKED: usize = 256 * 1024;
 const HTTP_PREFIXES: &[&[u8]] = &[
     b"POST /",
     b"GET /",
@@ -43,17 +48,31 @@ pub(super) enum Upload {
         head: Bytes,
         body: Bytes,
     },
+    Masked {
+        head: Bytes,
+        body: Bytes,
+    },
+}
+
+enum Payload {
+    Http(Option<[u8; 32]>),
+    Ws,
+    Masked,
 }
 
 #[derive(Clone, Copy)]
 enum Mode {
     Http,
-    Ws { fragmented: bool },
+    Ws {
+        fragmented: bool,
+        negotiated: Negotiated,
+    },
     Raw,
 }
 
 pub(super) struct UploadReader<R> {
     reader: R,
+    version: Version,
     mode: Mode,
     pending: BytesMut,
     body: BytesMut,
@@ -66,12 +85,18 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
     pub(super) fn new(reader: R) -> Self {
         Self {
             reader,
+            version: Version::V2,
             mode: Mode::Http,
             pending: BytesMut::new(),
             body: BytesMut::new(),
             upgrade: None,
             raw_left: 0,
         }
+    }
+
+    pub(super) fn with_version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
     }
 
     pub(super) fn with_upgrade(mut self, upgrade: UpgradeObserver) -> Self {
@@ -110,9 +135,18 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
         }
         if matches!(self.mode, Mode::Ws { .. })
             && let Some(observer) = self.upgrade.take()
-            && let Err(reason) = observer.finish()
         {
-            return Ok(Some(self.passthrough(reason)));
+            match observer.finish() {
+                Some(Negotiated::Plain) => {}
+                Some(negotiated @ Negotiated::Pmd { .. }) if self.version == Version::V3 => {
+                    self.mode = Mode::Ws {
+                        fragmented: false,
+                        negotiated,
+                    };
+                }
+                Some(_) => return Ok(Some(self.passthrough("ws_unsupported"))),
+                None => return Ok(Some(self.passthrough("ws_unconfirmed"))),
+            }
         }
         let n = match timeout(PREFIX_WAIT, self.header_len()).await {
             Ok(Ok(Some(n))) => n,
@@ -120,74 +154,104 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Ok(Some(self.passthrough("prefix_timeout"))),
         };
-        let (len, scope) = match self.mode {
+        match self.mode {
             Mode::Http => match classify(&self.pending[..n], true) {
-                Some(Http::Upgrade { offered }) => return Ok(Some(self.upgrade_head(n, offered))),
-                Some(Http::Plain) if self.pending.len() == n => {
-                    return Ok(Some(Upload::PlainHttp {
-                        head: mem::take(&mut self.pending).freeze(),
-                    }));
-                }
+                Some(Http::Upgrade(switch)) => Ok(Some(self.upgrade_head(n, switch))),
+                Some(Http::Plain) if self.pending.len() == n => Ok(Some(Upload::PlainHttp {
+                    head: mem::take(&mut self.pending).freeze(),
+                })),
                 // Bytes beyond this request could belong to a pipeline. Don't guess.
-                Some(Http::Post { len, scope }) if self.pending.len() <= n + len => (len, scope),
-                Some(_) => return Ok(Some(self.passthrough("http_surplus"))),
-                None => return Ok(Some(self.passthrough("unsupported_http"))),
-            },
-            Mode::Ws { fragmented } => {
-                let Some(len) = frame_len(&self.pending[..n]) else {
-                    return Ok(Some(self.passthrough("invalid_ws_length")));
-                };
-                let first = self.pending[0];
-                if first != 0x81
-                    || self.pending[1] & 0x80 == 0
-                    || fragmented
-                    || len > MAX_BODY as u64
-                {
-                    let opcode = first & 0x0f;
-                    let fin = first & 0x80 != 0;
-                    if first & 0x70 != 0
-                        || !matches!(opcode, 0..=2 | 8..=10)
-                        || (opcode >= 8 && (!fin || len > 125))
-                        || (opcode < 8 && (opcode == 0) != fragmented)
-                    {
-                        return Ok(Some(self.passthrough("invalid_ws_frame")));
-                    }
-                    if opcode < 8 {
-                        self.mode = Mode::Ws { fragmented: !fin };
-                    }
-                    self.raw_left = n as u64 + len;
-                    return Ok(Some(self.raw()));
+                Some(Http::Post { len, scope }) if self.pending.len() <= n + len => {
+                    self.message(n, len, Payload::Http(scope)).await
                 }
-                (usize::try_from(len)?, None)
-            }
+                Some(_) => Ok(Some(self.passthrough("http_surplus"))),
+                None => Ok(Some(self.passthrough("unsupported_http"))),
+            },
+            Mode::Ws {
+                fragmented,
+                negotiated,
+            } => self.frame(n, fragmented, negotiated).await,
             Mode::Raw => unreachable!(),
-        };
-        self.message(n, len, scope).await
+        }
     }
 
-    fn upgrade_head(&mut self, n: usize, offered: bool) -> Upload {
-        if offered {
+    fn upgrade_head(&mut self, n: usize, switch: Switch) -> Upload {
+        // v2 historically recognizes an extension-free request without a reply.
+        if self.version == Version::V3 || switch.offered.is_some() {
             let Some(observer) = &self.upgrade else {
                 return self.passthrough("ws_unobserved");
             };
             if self.pending.len() != n {
                 return self.passthrough("ws_early_data");
             }
-            observer.arm();
+            observer.arm(switch);
         } else {
             self.upgrade = None;
         }
-        self.mode = Mode::Ws { fragmented: false };
+        self.mode = Mode::Ws {
+            fragmented: false,
+            negotiated: Negotiated::Plain,
+        };
         Upload::Raw(self.pending.split_to(n).freeze())
     }
 
-    async fn message(
+    async fn frame(
         &mut self,
         n: usize,
-        len: usize,
-        scope: Option<[u8; 32]>,
+        fragmented: bool,
+        negotiated: Negotiated,
     ) -> Result<Option<Upload>> {
-        self.read_body(n, len).await?;
+        let Some(len) = frame_len(&self.pending[..n]) else {
+            return Ok(Some(self.passthrough("invalid_ws_length")));
+        };
+        let first = self.pending[0];
+        let masked = self.pending[1] & 0x80 != 0;
+        let opcode = first & 0x0f;
+        let fin = first & 0x80 != 0;
+        // PMD permits RSV1 only on the first data frame of a message. Control
+        // frames can interrupt a fragment chain but never change its state.
+        if (!masked && self.version == Version::V3)
+            || first & 0x30 != 0
+            || (first & 0x40 != 0
+                && !(matches!(negotiated, Negotiated::Pmd { .. }) && matches!(opcode, 1 | 2)))
+            || !matches!(opcode, 0..=2 | 8..=10)
+            || (opcode >= 8 && (!fin || len > 125))
+            || (opcode == 8 && len == 1)
+            || (opcode < 8 && (opcode == 0) != fragmented)
+        {
+            return Ok(Some(self.passthrough("invalid_ws_frame")));
+        }
+        if opcode < 8 {
+            self.mode = Mode::Ws {
+                fragmented: !fin,
+                negotiated,
+            };
+        }
+        if masked && first == 0x81 && len <= MAX_BODY as u64 {
+            return self.message(n, usize::try_from(len)?, Payload::Ws).await;
+        }
+        if first == 0xc1
+            && negotiated
+                == (Negotiated::Pmd {
+                    client_no_context_takeover: true,
+                })
+            && (MIN_MASKED as u64..=MAX_MASKED as u64).contains(&len)
+        {
+            return self
+                .message(n, usize::try_from(len)?, Payload::Masked)
+                .await;
+        }
+        self.raw_left = n as u64 + len;
+        Ok(Some(self.raw()))
+    }
+
+    async fn message(&mut self, n: usize, len: usize, payload: Payload) -> Result<Option<Upload>> {
+        let wait = if matches!(payload, Payload::Masked) {
+            MASKED_WAIT
+        } else {
+            BODY_WAIT
+        };
+        self.read_body(n, len, wait).await?;
         let head = self.pending.split_to(n).freeze();
         if self.body.len() < len {
             // Timeout or EOF. The body includes every byte prefetched after head.
@@ -199,17 +263,24 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             return Ok(Some(Upload::Raw(head)));
         }
         let mut body = mem::take(&mut self.body);
-        Ok(Some(if matches!(self.mode, Mode::Http) {
+        if let Payload::Http(scope) = payload {
             // No pipeline was prefetched. Release the header allocation, even
             // if this reader now waits indefinitely for the next request.
             self.pending = BytesMut::new();
-            Upload::Http {
+            return Ok(Some(Upload::Http {
                 head,
                 body: body.freeze(),
                 scope,
+            }));
+        }
+        self.pending.advance(len.min(self.pending.len()));
+        Ok(Some(if matches!(payload, Payload::Masked) {
+            mask_pmd(&head, &mut body)?;
+            Upload::Masked {
+                head,
+                body: body.freeze(),
             }
         } else {
-            self.pending.advance(len.min(self.pending.len()));
             mask(&head, &mut body)?;
             Upload::Ws {
                 head,
@@ -262,7 +333,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
         }
     }
 
-    async fn read_body(&mut self, n: usize, len: usize) -> io::Result<()> {
+    async fn read_body(&mut self, n: usize, len: usize, wait: Duration) -> io::Result<()> {
         // An anchor can outlive the TCP connection. Never give it a slice whose
         // allocation also contains credentials, a mask, or a subsequent request.
         if self.body.is_empty() {
@@ -271,7 +342,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
                 .extend_from_slice(&self.pending[n..self.pending.len().min(n + len)]);
         }
         if self.body.len() < len {
-            timeout(BODY_WAIT, async {
+            timeout(wait, async {
                 while self.body.len() < len {
                     let room = len - self.body.len();
                     if self
@@ -309,7 +380,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
 
 enum Http {
     Plain,
-    Upgrade { offered: bool },
+    Upgrade(Switch),
     Post { len: usize, scope: Option<[u8; 32]> },
 }
 
@@ -413,19 +484,16 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
     let connection = get("connection");
     let extensions = get("sec-websocket-extensions");
     if let Some(upgrade) = get("upgrade") {
-        return (req.method == Some("GET")
-            && upgrade_connection(connection?)
-            && length.is_none_or(|v| v == b"0")
-            && upgrade.eq_ignore_ascii_case(b"websocket")
-            && extensions.is_none_or(|v| !v.is_empty())
-            && get("sec-websocket-version")? == b"13"
-            && BASE64_STANDARD
-                .decode_slice(get("sec-websocket-key")?, &mut [0; 18])
-                .ok()?
-                == 16)
-            .then_some(Http::Upgrade {
-                offered: extensions.is_some(),
-            });
+        if req.method != Some("GET")
+            || !upgrade_connection(connection?)
+            || length.is_some_and(|v| v != b"0")
+            || !upgrade.eq_ignore_ascii_case(b"websocket")
+            || get("sec-websocket-version")? != b"13"
+            || get("sec-websocket-accept").is_some()
+        {
+            return None;
+        }
+        return Switch::new(headers).map(Http::Upgrade);
     }
     if extensions.is_some()
         || connection.is_some_and(|v| {
@@ -558,8 +626,253 @@ fn request_scope(path: &str, headers: &[Header<'_>]) -> Option<[u8; 32]> {
     Some(digest.finalize().into())
 }
 
-// The reply path is also called for disabled HTTP history. Stay inert outside
-// the one bounded response head following an extension offer.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Negotiated {
+    Plain,
+    Pmd { client_no_context_takeover: bool },
+    Unsupported,
+}
+
+#[derive(Default)]
+struct Deflate {
+    server_no_context_takeover: bool,
+    client_no_context_takeover: bool,
+    server_max_window_bits: Option<u8>,
+    client_max_window_bits: Option<u8>,
+}
+
+impl Deflate {
+    fn accepts(&self, reply: &Self) -> bool {
+        // RFC 7692 §7.1: the client's own limits are hints. The server may
+        // impose no-context in either direction, but may not negotiate a
+        // client window unless the client offered that capability.
+        (!self.server_no_context_takeover || reply.server_no_context_takeover)
+            && self.server_max_window_bits.is_none_or(|limit| {
+                reply
+                    .server_max_window_bits
+                    .is_some_and(|bits| bits <= limit)
+            })
+            && (reply.client_max_window_bits.is_none() || self.client_max_window_bits.is_some())
+    }
+}
+
+enum Extension {
+    Pmd(Deflate),
+    Other,
+}
+
+fn token(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
+fn window_bits(value: &[u8]) -> Option<u8> {
+    match value {
+        [n @ b'8'..=b'9'] => Some(n - b'0'),
+        [b'1', n @ b'0'..=b'5'] => Some(10 + (n - b'0')),
+        _ => None,
+    }
+}
+
+// Parse one extension, not a list. A comma in a response is never valid
+// here. Quoted parameter values must also be tokens; decline escapes.
+fn extension(value: &[u8], offer: bool) -> Option<Extension> {
+    let mut parts = value.split(|&b| b == b';').map(<[u8]>::trim_ascii);
+    let name = parts.next()?;
+    if !token(name) {
+        return None;
+    }
+    let pmd = name == b"permessage-deflate";
+    let mut params = Deflate::default();
+    for part in parts {
+        let mut pair = part.splitn(2, |&b| b == b'=').map(<[u8]>::trim_ascii);
+        let key = pair.next()?;
+        let value = pair.next().map(|v| match v {
+            [b'"', inner @ .., b'"'] => inner,
+            _ => v,
+        });
+        if !token(key) || value.is_some_and(|v| !token(v)) {
+            return None;
+        }
+        if !pmd {
+            continue;
+        }
+        match (key, value) {
+            (b"server_no_context_takeover", None) if !params.server_no_context_takeover => {
+                params.server_no_context_takeover = true;
+            }
+            (b"client_no_context_takeover", None) if !params.client_no_context_takeover => {
+                params.client_no_context_takeover = true;
+            }
+            (b"server_max_window_bits", Some(v)) if params.server_max_window_bits.is_none() => {
+                params.server_max_window_bits = Some(window_bits(v)?);
+            }
+            (b"client_max_window_bits", v) if params.client_max_window_bits.is_none() => {
+                params.client_max_window_bits = Some(match v {
+                    Some(v) => window_bits(v)?,
+                    None if offer => 15,
+                    None => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(if pmd {
+        Extension::Pmd(params)
+    } else {
+        Extension::Other
+    })
+}
+
+pub(super) struct Switch {
+    accept: [u8; 28],
+    offered: Option<Vec<Deflate>>,
+    protocols: Vec<[u8; 32]>,
+    head: BytesMut,
+}
+
+pub(super) fn upgrade_request(head: &[u8]) -> Option<Switch> {
+    if !head.starts_with(b"GET /") {
+        return None;
+    }
+    match classify(head, false)? {
+        Http::Upgrade(switch) => Some(switch),
+        _ => None,
+    }
+}
+
+impl Switch {
+    fn new(headers: &[Header<'_>]) -> Option<Self> {
+        let key = header(headers, "sec-websocket-key")?;
+        if BASE64_STANDARD.decode_slice(key, &mut [0; 18]) != Ok(16) {
+            return None;
+        }
+        // RFC 6455 §4.2.2 hashes the encoded key, not its decoded bytes.
+        let digest = Sha1::new()
+            .chain_update(key)
+            .chain_update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            .finalize();
+        let mut accept = [0; 28];
+        BASE64_STANDARD.encode_slice(digest, &mut accept).ok()?;
+        let offered = if let Some(list) = header(headers, "sec-websocket-extensions") {
+            let mut offers = Vec::new();
+            for entry in list.split(|&b| b == b',') {
+                if let Extension::Pmd(params) = extension(entry, true)? {
+                    offers.push(params);
+                }
+            }
+            Some(offers)
+        } else {
+            None
+        };
+        // Subprotocol offers can contain credentials. Retain only a bounded
+        // set of fingerprints to verify a case-sensitive selection.
+        let mut protocols = Vec::new();
+        if let Some(list) = header(headers, "sec-websocket-protocol") {
+            for name in list.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+                if protocols.len() == 32 || !token(name) {
+                    return None;
+                }
+                let digest = Sha256::digest(name).into();
+                if protocols.contains(&digest) {
+                    return None;
+                }
+                protocols.push(digest);
+            }
+        }
+        Some(Self {
+            accept,
+            offered,
+            protocols,
+            head: BytesMut::new(),
+        })
+    }
+
+    // The returned offset is in this read. Never copy a coalesced frame or
+    // rescan the buffered prefix when the handshake arrives byte by byte.
+    pub(super) fn observe(&mut self, bytes: &[u8]) -> Option<(usize, Negotiated)> {
+        const END: &[u8] = b"\r\n\r\n";
+        let remaining = MAX_HEAD - self.head.len();
+        let bytes = &bytes[..bytes.len().min(remaining)];
+        let boundary = (1..4)
+            .find(|&n| self.head.ends_with(&END[..4 - n]) && bytes.starts_with(&END[4 - n..]));
+        let Some(end) = boundary.or_else(|| bytes.windows(4).position(|w| w == END).map(|i| i + 4))
+        else {
+            if bytes.len() == remaining {
+                return Some((remaining, Negotiated::Unsupported));
+            }
+            self.head.extend_from_slice(bytes);
+            return None;
+        };
+        let mut head = &bytes[..end];
+        if !self.head.is_empty() {
+            self.head.extend_from_slice(head);
+            head = &self.head;
+        }
+        Some((end, self.negotiate(head).unwrap_or(Negotiated::Unsupported)))
+    }
+
+    fn negotiate(&self, head: &[u8]) -> Option<Negotiated> {
+        let mut slots = [httparse::EMPTY_HEADER; 96];
+        let mut reply = httparse::Response::new(&mut slots);
+        if !head.starts_with(b"HTTP/1.1 101 ")
+            || !complete_head(head)
+            || reply.parse(head).ok()? != Status::Complete(head.len())
+            || reply.version != Some(1)
+            || reply.code != Some(101)
+            || !unique_headers(reply.headers)
+            || reply.headers.iter().any(|h| {
+                h.name.contains('_')
+                    || sensitive(h.name)
+                    || named(
+                        h.name,
+                        &[
+                            "transfer-encoding",
+                            "content-length",
+                            "te",
+                            "trailer",
+                            "content-encoding",
+                            "content-range",
+                            "sec-websocket-version",
+                        ],
+                    )
+            })
+        {
+            return None;
+        }
+        let get = |name: &str| header(reply.headers, name);
+        if !upgrade_connection(get("connection")?)
+            || !get("upgrade")?.eq_ignore_ascii_case(b"websocket")
+            || get("sec-websocket-accept")? != self.accept
+            || get("sec-websocket-protocol")
+                .is_some_and(|name| !self.protocols.contains(&Sha256::digest(name).into()))
+        {
+            return None;
+        }
+        let Some(value) = get("sec-websocket-extensions") else {
+            return Some(Negotiated::Plain);
+        };
+        let Extension::Pmd(params) = extension(value, false)? else {
+            return None;
+        };
+        if !self
+            .offered
+            .as_ref()?
+            .iter()
+            .any(|offer| offer.accepts(&params))
+        {
+            return None;
+        }
+        Some(Negotiated::Pmd {
+            client_no_context_takeover: params.client_no_context_takeover,
+        })
+    }
+}
+
+// The reply path is also called for disabled HTTP history. Stay inert
+// outside the single bounded upgrade response.
 #[derive(Clone, Default)]
 pub(super) struct UpgradeObserver(Arc<UpgradeState>);
 
@@ -570,13 +883,17 @@ struct UpgradeState {
 }
 
 #[derive(Default)]
-struct UpgradeResponse {
-    head: BytesMut,
-    decision: Option<Result<(), &'static str>>,
+enum UpgradeResponse {
+    #[default]
+    Idle,
+    Watching(Switch),
+    Ready(Negotiated),
 }
 
 impl UpgradeObserver {
-    fn arm(&self) {
+    fn arm(&self, switch: Switch) {
+        *self.0.response.lock().expect("upgrade mutex poisoned") =
+            UpgradeResponse::Watching(switch);
         self.0.watching.store(true, Ordering::Release);
     }
 
@@ -585,66 +902,26 @@ impl UpgradeObserver {
             return;
         }
         let mut response = self.0.response.lock().expect("upgrade mutex poisoned");
-        if !self.0.watching.load(Ordering::Acquire) {
-            return;
-        }
-        let head = &mut response.head;
-        let start = head.len().saturating_sub(3);
-        head.extend_from_slice(&bytes[..bytes.len().min(MAX_HEAD - head.len())]);
-        let decision = if let Some(end) = head[start..].windows(4).position(|w| w == b"\r\n\r\n") {
-            extension_declined(&head[..start + end + 4])
-        } else if head.len() == MAX_HEAD {
-            Err("ws_invalid_response")
-        } else {
+        let UpgradeResponse::Watching(switch) = &mut *response else {
             return;
         };
-        response.head = BytesMut::new();
-        response.decision = Some(decision);
+        let Some((_, negotiated)) = switch.observe(bytes) else {
+            return;
+        };
+        *response = UpgradeResponse::Ready(negotiated);
         self.0.watching.store(false, Ordering::Release);
     }
 
     // First client byte after the offer: never stall the stream to wait for
     // confirmation or try to find another frame boundary after early data.
-    fn finish(&self) -> Result<(), &'static str> {
+    fn finish(&self) -> Option<Negotiated> {
         let mut response = self.0.response.lock().expect("upgrade mutex poisoned");
         self.0.watching.store(false, Ordering::Release);
-        mem::take(&mut *response)
-            .decision
-            .unwrap_or(Err("ws_unconfirmed"))
+        match mem::take(&mut *response) {
+            UpgradeResponse::Ready(negotiated) => Some(negotiated),
+            _ => None,
+        }
     }
-}
-
-fn extension_declined(head: &[u8]) -> Result<(), &'static str> {
-    let mut slots = [httparse::EMPTY_HEADER; 96];
-    let mut reply = httparse::Response::new(&mut slots);
-    if !head.starts_with(b"HTTP/1.1 101 ")
-        || !complete_head(head)
-        || reply.parse(head) != Ok(Status::Complete(head.len()))
-        || reply.version != Some(1)
-        || reply.code != Some(101)
-        || !unique_headers(reply.headers)
-        || reply.headers.iter().any(|h| {
-            h.name.contains('_')
-                || named(
-                    h.name,
-                    &["transfer-encoding", "content-length", "te", "trailer"],
-                )
-        })
-    {
-        return Err("ws_invalid_response");
-    }
-    let get = |name: &str| header(reply.headers, name);
-    if get("sec-websocket-extensions").is_some() {
-        return Err("ws_extension");
-    }
-    if !get("connection").is_some_and(upgrade_connection)
-        || !get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
-        || !get("sec-websocket-accept")
-            .is_some_and(|v| BASE64_STANDARD.decode_slice(v, &mut [0; 21]) == Ok(20))
-    {
-        return Err("ws_invalid_response");
-    }
-    Ok(())
 }
 
 fn frame_head_len(second: u8) -> usize {
@@ -671,12 +948,25 @@ fn frame_len(head: &[u8]) -> Option<u64> {
 }
 
 pub(super) fn mask(head: &[u8], body: &mut [u8]) -> Result<()> {
+    mask_frame(head, body, 0x81, 0..=MAX_BODY)
+}
+
+pub(super) fn mask_pmd(head: &[u8], body: &mut [u8]) -> Result<()> {
+    mask_frame(head, body, 0xc1, MIN_MASKED..=MAX_MASKED)
+}
+
+fn mask_frame(
+    head: &[u8],
+    body: &mut [u8],
+    first: u8,
+    limits: RangeInclusive<usize>,
+) -> Result<()> {
     ensure!(
         head.len() >= 6
-            && head[0] == 0x81
+            && head[0] == first
             && head[1] & 0x80 != 0
             && head.len() == frame_head_len(head[1])
-            && body.len() <= MAX_BODY
+            && limits.contains(&body.len())
             && frame_len(head) == Some(body.len() as u64),
         "invalid masked text frame"
     );

@@ -84,7 +84,8 @@ fn supported_alpns(mode: &crate::AgentMode) -> Vec<String> {
     ];
     if matches!(mode, crate::AgentMode::Listener) {
         alpns.push(String::from_utf8_lossy(portl_proto::tcp_v2::ALPN_TCP_V2).into());
-        alpns.push(String::from_utf8_lossy(portl_core::delta::ALPN).into());
+        alpns.push(String::from_utf8_lossy(portl_core::delta::ALPN_V2).into());
+        alpns.push(String::from_utf8_lossy(portl_core::delta::ALPN_V3).into());
     }
     alpns
 }
@@ -261,10 +262,13 @@ mod tests {
             upstream_host: "slicer.test".to_owned(),
             upstream_port: 8080,
         };
-        let delta = String::from_utf8_lossy(portl_core::delta::ALPN).into_owned();
         let listener = supported_alpns(&AgentMode::Listener);
-        assert!(listener.contains(&delta));
         assert!(!listener.iter().any(|alpn| alpn == "portl/tcp-delta/v1"));
-        assert!(!supported_alpns(&gateway).contains(&delta));
+        let gateway = supported_alpns(&gateway);
+        for alpn in [portl_core::delta::ALPN_V2, portl_core::delta::ALPN_V3] {
+            let delta = String::from_utf8_lossy(alpn).into_owned();
+            assert!(listener.contains(&delta));
+            assert!(!gateway.contains(&delta));
+        }
     }
 }

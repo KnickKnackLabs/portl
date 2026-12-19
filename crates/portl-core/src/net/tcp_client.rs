@@ -6,6 +6,7 @@ use iroh::endpoint::{Connection, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::delta::Version;
 use crate::io::{BufferedRecv, read_postcard_prefix};
 use crate::wire::StreamPreamble;
 use crate::wire::tcp::{
@@ -35,7 +36,7 @@ fn check_connect_ack(ack: &TcpAck, alpn: &[u8]) -> Result<()> {
     if ack.ok {
         return Ok(());
     }
-    if alpn == crate::delta::ALPN {
+    if Version::from_alpn(alpn).is_some() {
         bail!(TcpRequestRejected("tcp delta request rejected".to_owned()));
     }
     let protocol = if alpn == ALPN_TCP_V2 { "tcp v2" } else { "tcp" };
@@ -57,24 +58,46 @@ pub async fn open_tcp(
     open_tcp_v1_connect(connection, session, host, port, ALPN_TCP_V1).await
 }
 
+/// Select the newest TCP delta version advertised by this authenticated session.
+#[must_use]
+pub fn delta_version(session: &PeerSession) -> Option<Version> {
+    [Version::V3, Version::V2]
+        .into_iter()
+        .find(|version| session.supports_alpn(version.alpn()))
+}
+
 /// Open only after capability discovery. Both modes use this stream; never retry the dial.
 pub async fn open_delta_tcp(
     connection: &Connection,
     session: &PeerSession,
     host: &str,
     port: u16,
+    version: Version,
 ) -> Result<(SendStream, BufferedRecv, DeltaMode)> {
-    if !session.supports_alpn(crate::delta::ALPN) {
+    let alpn = version.alpn();
+    if !session.supports_alpn(alpn) {
         bail!("peer did not advertise TCP delta support");
     }
-    let (send, mut recv) =
-        open_tcp_v1_connect(connection, session, host, port, crate::delta::ALPN).await?;
+    let (send, mut recv) = open_tcp_v1_connect(connection, session, host, port, alpn)
+        .await
+        .map_err(|err| {
+            if err.is::<TcpRequestRejected>() {
+                err
+            } else {
+                // QUIC errors can carry a peer-controlled close reason.
+                anyhow::anyhow!("open TCP delta stream failed")
+            }
+        })?;
     let mode = read_delta_mode(&mut recv).await?;
     Ok((send, recv, mode))
 }
 
 async fn read_delta_mode(recv: &mut (impl AsyncRead + Unpin)) -> Result<DeltaMode> {
-    match recv.read_u8().await.context("read TCP delta mode")? {
+    match recv
+        .read_u8()
+        .await
+        .map_err(|_| anyhow::anyhow!("read TCP delta mode"))?
+    {
         0 => Ok(DeltaMode::Plain),
         1 => Ok(DeltaMode::Compressed),
         _ => bail!("invalid TCP delta mode"),
@@ -482,10 +505,144 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use tokio::io::AsyncReadExt;
+
+    use crate::test_util::pair;
+
     use super::{
-        ALPN_TCP_V1, ALPN_TCP_V2, DeltaMode, TcpAck, TcpForwardStats, TcpRequestRejected,
-        bind_local_forward_listener, check_connect_ack, format_close_line, read_delta_mode,
+        ALPN_TCP_V1, ALPN_TCP_V2, DeltaMode, PeerSession, TcpAck, TcpForwardStats, TcpReq,
+        TcpRequestRejected, Version, bind_local_forward_listener, check_connect_ack, delta_version,
+        format_close_line, open_delta_tcp, read_delta_mode, read_postcard_prefix,
     };
+
+    fn session(alpns: &[&[u8]]) -> PeerSession {
+        PeerSession {
+            peer_token: [0xa8; 16],
+            effective_caps: crate::ticket::schema::Capabilities {
+                presence: 0,
+                shell: None,
+                tcp: None,
+                udp: None,
+                fs: None,
+                vpn: None,
+                meta: None,
+                unix: None,
+            },
+            server_time: 0,
+            client_nonce_hash: [0; 16],
+            supported_alpns: alpns
+                .iter()
+                .map(|alpn| String::from_utf8_lossy(alpn).into_owned())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn newest_exact_advertisement_wins_regardless_of_order() {
+        let (v2, v3) = (Version::V2.alpn(), Version::V3.alpn());
+        for (alpns, expected) in [
+            (&[ALPN_TCP_V2, b"portl/tcp-delta/v30"][..], None),
+            (&[v2, b"portl/tcp-delta/v30"][..], Some(Version::V2)),
+            (&[v3][..], Some(Version::V3)),
+            (&[v2, v3][..], Some(Version::V3)),
+            (&[v3, v2][..], Some(Version::V3)),
+        ] {
+            assert_eq!(delta_version(&session(alpns)), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_open_uses_only_the_requested_advertised_version_and_keeps_plain_bytes() {
+        const TEST_ALPN: &[u8] = b"portl/test-delta-open";
+        const BANNER: &[u8] = b"\x00\x01server banner";
+        const REQUEST: &[u8] = b"\x01\x00client payload";
+        const PEER_DETAIL: &str = "peer-supplied detail";
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair().await.unwrap();
+            server.inner().set_alpns(vec![TEST_ALPN.to_vec()]);
+            let (client, server) =
+                tokio::join!(client.inner().connect(server.addr(), TEST_ALPN), async {
+                    server.inner().accept().await.unwrap().await.unwrap()
+                },);
+            let client = client.unwrap();
+            let server_side = async {
+                for (version, host, ok) in [
+                    (Version::V2, "v2.test", true),
+                    (Version::V3, "reject.test", false),
+                    (Version::V3, "v3.test", true),
+                    (Version::V3, "close.test", false),
+                ] {
+                    let (mut send, recv) = server.accept_bi().await.unwrap();
+                    let (req, mut recv) = read_postcard_prefix::<TcpReq>(recv, 1024).await.unwrap();
+                    assert_eq!(req.preamble.alpn.as_bytes(), version.alpn());
+                    assert_eq!(req.preamble.peer_token, [0xa8; 16]);
+                    assert_eq!(req.host, host);
+                    if host == "close.test" {
+                        server.close(0u32.into(), PEER_DETAIL.as_bytes());
+                        break;
+                    }
+                    let mut bytes = postcard::to_stdvec(&TcpAck {
+                        ok,
+                        error: (!ok).then(|| PEER_DETAIL.to_owned()),
+                    })
+                    .unwrap();
+                    if ok {
+                        bytes.push(0);
+                        bytes.extend_from_slice(BANNER);
+                    }
+                    send.write_all(&bytes).await.unwrap();
+                    if ok {
+                        let mut request = [0; REQUEST.len()];
+                        recv.read_exact(&mut request).await.unwrap();
+                        assert_eq!(request.as_slice(), REQUEST);
+                    }
+                    send.finish().unwrap();
+                }
+            };
+            let client_side = async {
+                let v2_only = session(&[Version::V2.alpn()]);
+                let both = session(&[Version::V2.alpn(), Version::V3.alpn()]);
+                let err = open_delta_tcp(&client, &v2_only, "v2.test", 80, Version::V3)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "peer did not advertise TCP delta support");
+
+                for (version, host) in [(Version::V2, "v2.test"), (Version::V3, "v3.test")] {
+                    if version == Version::V3 {
+                        let err = open_delta_tcp(&client, &both, "reject.test", 80, version)
+                            .await
+                            .unwrap_err();
+                        assert!(err.is::<TcpRequestRejected>());
+                        assert_eq!(format!("{err:#}"), "tcp delta request rejected");
+                    }
+                    let offered = if version == Version::V2 {
+                        &v2_only
+                    } else {
+                        &both
+                    };
+                    let (mut send, mut recv, mode) =
+                        open_delta_tcp(&client, offered, host, 80, version)
+                            .await
+                            .unwrap();
+                    assert_eq!(mode, DeltaMode::Plain);
+                    let mut banner = [0; BANNER.len()];
+                    recv.read_exact(&mut banner).await.unwrap();
+                    assert_eq!(banner.as_slice(), BANNER);
+                    send.write_all(REQUEST).await.unwrap();
+                    send.finish().unwrap();
+                    assert_eq!(recv.read(&mut [0]).await.unwrap(), 0);
+                }
+                let err = open_delta_tcp(&client, &both, "close.test", 80, Version::V3)
+                    .await
+                    .unwrap_err();
+                assert_eq!(format!("{err:#}"), "open TCP delta stream failed");
+            };
+            tokio::join!(server_side, client_side);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn delta_mode_leaves_immediate_server_banner_intact() {
@@ -507,7 +664,12 @@ mod tests {
 
     #[test]
     fn negative_connect_ack_is_typed_and_delta_does_not_echo_peer_text() {
-        for alpn in [ALPN_TCP_V1, ALPN_TCP_V2, crate::delta::ALPN] {
+        for alpn in [
+            ALPN_TCP_V1,
+            ALPN_TCP_V2,
+            Version::V2.alpn(),
+            Version::V3.alpn(),
+        ] {
             let ack = TcpAck {
                 ok: false,
                 error: Some("peer detail".to_owned()),
@@ -516,7 +678,7 @@ mod tests {
             assert!(error.is::<TcpRequestRejected>());
             assert_eq!(
                 error.to_string().contains("peer detail"),
-                alpn != crate::delta::ALPN
+                Version::from_alpn(alpn).is_none()
             );
         }
     }

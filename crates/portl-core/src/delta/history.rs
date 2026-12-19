@@ -10,7 +10,8 @@ use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 
 use super::codec::Anchor;
-use super::response::{Outcome, Response};
+use super::response::{Kind, Outcome, Response, Span};
+use super::{Version, upload};
 
 const SLOTS: usize = 8;
 // Keep the highest distinct generations, not a bitmap of adjacent sequence
@@ -181,6 +182,8 @@ impl History {
 enum Stream {
     Idle,
     Reserved(u64),
+    Switching(upload::Switch),
+    Upgraded(Kind),
     Pending(u64),
     Skipping(Response),
     // The client may already have sent a request referencing the valid first
@@ -211,7 +214,8 @@ fn history_disabled(reason: &'static str) {
 }
 
 pub(super) struct Exchange {
-    pub(super) upgrade: super::upload::UpgradeObserver,
+    pub(super) upgrade: upload::UpgradeObserver,
+    pub(super) version: Version,
     history: History,
     host: Arc<str>,
     port: u16,
@@ -221,9 +225,10 @@ pub(super) struct Exchange {
 }
 
 impl Exchange {
-    pub(super) fn new(history: History, host: &str, port: u16) -> Self {
+    pub(super) fn new(history: History, host: &str, port: u16, version: Version) -> Self {
         Self {
-            upgrade: super::upload::UpgradeObserver::default(),
+            upgrade: upload::UpgradeObserver::default(),
+            version,
             history,
             host: Arc::from(host),
             port,
@@ -332,7 +337,7 @@ impl Exchange {
                 return;
             }
         }
-        *stream = Stream::Skipping(Response::skipping(head_only));
+        *stream = Stream::Skipping(Response::skipping(head_only).with_version(self.version));
     }
 
     pub(super) fn begin(&self, seq: u64, body: Bytes) {
@@ -359,12 +364,15 @@ impl Exchange {
         let mut pool = self.history.pool();
         let Some(slot) = pool.current(seq) else {
             // A newer independent upload overtook this one before dispatch.
+            // Consume exactly one response as before, without promoting it.
+            drop(pool);
+            history_disabled("superseded");
             *stream = Stream::Skipping(Response::skipping(false));
             return;
         };
         slot.previous = None;
         slot.body = body;
-        slot.response = Some(Response::new());
+        slot.response = Some(Response::new().with_version(self.version));
         *stream = Stream::Pending(seq);
     }
 
@@ -389,7 +397,7 @@ impl Exchange {
                     }
                 })
             }
-            Stream::Idle | Stream::Skipping(_) => None,
+            Stream::Idle | Stream::Skipping(_) | Stream::Switching(_) | Stream::Upgraded(_) => None,
         };
         *stream = Stream::Disabled(pin);
         history_disabled(reason);
@@ -399,35 +407,75 @@ impl Exchange {
         self.disable(&mut self.stream(), "raw");
     }
 
-    pub(super) fn observe(&self, bytes: &[u8]) {
+    // Agent only, before dispatch. A switch request must be a whole raw
+    // record at a trusted HTTP boundary. Later raw frames (including control
+    // frames) are not new requests and must not cancel the watcher or scope.
+    pub(super) fn raw(&self, bytes: &[u8]) {
+        let mut stream = self.stream();
+        match *stream {
+            Stream::Switching(_) | Stream::Upgraded(_) => return,
+            Stream::Idle if self.version == Version::V3 => {
+                if let Some(switch) = upload::upgrade_request(bytes) {
+                    *stream = Stream::Switching(switch);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.disable(&mut stream, "raw");
+    }
+
+    pub(super) fn observe(&self, bytes: &[u8]) -> Span {
         self.upgrade.observe(bytes);
         if bytes.is_empty() {
-            return;
+            return Span::RAW;
         }
         let mut stream = self.stream();
-        let seq = match &mut *stream {
-            Stream::Pending(seq) => *seq,
+        match &mut *stream {
+            Stream::Pending(seq) => {
+                let seq = *seq;
+                self.observe_pending(&mut stream, seq, bytes)
+            }
             Stream::Skipping(response) => {
-                match response.feed(bytes) {
+                let (outcome, span) = response.feed(bytes);
+                match outcome {
                     Outcome::Pending => {}
                     Outcome::Discard { surplus } => *stream = Stream::after_response(surplus),
                     Outcome::Complete(_) => *stream = Stream::Idle,
                     Outcome::CompleteWithSurplus(_) => *stream = Stream::after_response(true),
                     Outcome::Unsupported => self.disable(&mut stream, "unsupported_response"),
                 }
-                return;
+                span
             }
+            Stream::Switching(switch) => {
+                let Some((start, negotiated)) = switch.observe(bytes) else {
+                    return Span::RAW;
+                };
+                let kind = match negotiated {
+                    upload::Negotiated::Plain => Kind::Ws,
+                    upload::Negotiated::Pmd { .. } => Kind::Pmd,
+                    upload::Negotiated::Unsupported => {
+                        self.disable(&mut stream, "unsupported_upgrade");
+                        return Span::RAW;
+                    }
+                };
+                *stream = Stream::Upgraded(kind);
+                Span::new(kind, start..bytes.len())
+            }
+            Stream::Upgraded(kind) => Span::new(*kind, 0..bytes.len()),
             Stream::Idle => {
                 *stream = Stream::after_response(true);
-                return;
+                Span::RAW
             }
             Stream::Reserved(_) => {
                 self.disable(&mut stream, "early_response");
-                return;
+                Span::RAW
             }
-            Stream::Surplus | Stream::Disabled(_) => return,
-        };
+            Stream::Surplus | Stream::Disabled(_) => Span::RAW,
+        }
+    }
 
+    fn observe_pending(&self, stream: &mut Stream, seq: u64, bytes: &[u8]) -> Span {
         // Move just the observer out while feeding. Supersession can still drop
         // the body immediately; recheck the generation before publishing anything.
         let response = self
@@ -436,20 +484,20 @@ impl Exchange {
             .current(seq)
             .and_then(|slot| slot.response.take());
         let Some(mut response) = response else {
-            self.disable(&mut stream, "superseded");
-            return;
+            self.disable(stream, "superseded");
+            return Span::RAW;
         };
-        let outcome = response.feed(bytes);
+        let (outcome, span) = response.feed(bytes);
         let mut pool = self.history.pool();
         let Some(slot) = pool.current(seq) else {
             drop(pool);
-            self.disable(&mut stream, "superseded");
-            return;
+            self.disable(stream, "superseded");
+            return Span::RAW;
         };
         let surplus = match outcome {
             Outcome::Pending => {
                 slot.response = Some(response);
-                return;
+                return span;
             }
             Outcome::Complete(reply) => {
                 // The agent observes before forwarding; receipt of the same end
@@ -469,12 +517,13 @@ impl Exchange {
             }
             Outcome::Unsupported => {
                 drop(pool);
-                self.disable(&mut stream, "unsupported_response");
-                return;
+                self.disable(stream, "unsupported_response");
+                return Span::RAW;
             }
         };
         drop(pool);
         *stream = Stream::after_response(surplus);
+        span
     }
 }
 
@@ -498,7 +547,11 @@ mod tests {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
 
     fn socket(history: &History) -> Exchange {
-        Exchange::new(history.clone(), "localhost", 8317)
+        Exchange::new(history.clone(), "localhost", 8317, Version::V2)
+    }
+
+    fn streaming(history: &History) -> Exchange {
+        Exchange::new(history.clone(), "localhost", 8317, Version::V3)
     }
 
     fn start(exchange: &Exchange, caller: Scope) -> u64 {
@@ -564,8 +617,14 @@ mod tests {
         assert_eq!(base.expect("identified after independent reply").seq, seq);
         anonymous.plain(false);
         start(&socket(&history), [2; 32]);
-        start(&Exchange::new(history.clone(), "other", 8317), CALLER);
-        start(&Exchange::new(history, "localhost", 8318), CALLER);
+        start(
+            &Exchange::new(history.clone(), "other", 8317, Version::V2),
+            CALLER,
+        );
+        start(
+            &Exchange::new(history, "localhost", 8318, Version::V2),
+            CALLER,
+        );
         assert_eq!(first.reserve(Some(CALLER)).1.expect("same caller").seq, seq);
     }
 
@@ -671,12 +730,12 @@ mod tests {
         first.begin(1, Bytes::from_static(REQUEST));
         first.observe(RESPONSE);
         assert!(
-            Exchange::new(history.clone(), "other", 8317)
+            Exchange::new(history.clone(), "other", 8317, Version::V2)
                 .lookup(9, 1)
                 .is_err()
         );
         assert!(
-            Exchange::new(history.clone(), "localhost", 8318)
+            Exchange::new(history.clone(), "localhost", 8318, Version::V2)
                 .lookup(9, 1)
                 .is_err()
         );
@@ -954,5 +1013,153 @@ mod tests {
             assert!(socket(&history).lookup(17, 9).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn malformed_chunk_or_trailer_cannot_rearm_on_the_next_response() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+            Transfer-Encoding: chunked\r\n\r\n";
+        for broken in [
+            b"1\r\nx!".as_slice(),
+            b"0\r\nContent-Length: 4\r\n\r\n",
+            b"0\r\nmalformed\r\n\r\n",
+            b"1;=bad\r\n",
+        ] {
+            let agent = streaming(&History::default());
+            agent.plain(false);
+            assert_eq!(agent.observe(head), Span::RAW);
+            assert_eq!(agent.observe(b"2\r\nab\r\n"), Span::new(Kind::Sse, 0..7));
+            assert_eq!(agent.observe(broken), Span::RAW);
+            agent.plain(false);
+            assert_eq!(agent.observe(&[EVENTS, b"next"].concat()), Span::RAW);
+        }
+    }
+
+    const EVENTS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+        Content-Length: 4\r\n\r\n";
+
+    #[test]
+    fn keepalive_scopes_stop_at_each_callers_reply_and_preserve_receipts() {
+        let history = History::default();
+        let client = streaming(&history);
+        let first = start(&client, CALLER);
+        assert_eq!(client.observe(EVENTS), Span::RAW);
+        assert_eq!(client.observe(b"one"), Span::new(Kind::Sse, 0..3));
+        assert_eq!(streaming(&history).reserve(Some(CALLER)).0, 0);
+        assert_eq!(client.observe(b"!"), Span::new(Kind::Sse, 0..1));
+
+        // A HEAD can advertise the same representation; the next response
+        // starts at its own status line, not four bytes into that line.
+        client.plain(true);
+        assert_eq!(client.observe(EVENTS), Span::RAW);
+        client.begin(0, Bytes::new());
+        let next = [EVENTS, b"two?"].concat();
+        assert_eq!(
+            client.observe(&next),
+            Span::new(Kind::Sse, EVENTS.len()..next.len())
+        );
+        let other = [2; 32];
+        let second = start(&client, other);
+        let wire = [EVENTS, b"last", EVENTS, b"leak"].concat();
+        assert_eq!(
+            client.observe(&wire),
+            Span::new(Kind::Sse, EVENTS.len()..next.len())
+        );
+        assert_eq!(client.observe(&next), Span::RAW);
+        assert_eq!(client.reserve(Some(CALLER)).0, 0);
+        for (caller, seq, reply) in [(CALLER, first, "one!"), (other, second, "last")] {
+            let (_, base) = streaming(&history).reserve(Some(caller));
+            let base = base.expect("only the caller's exact first response was published");
+            assert_eq!(base.seq, seq);
+            assert_eq!(base.reply, reply);
+        }
+    }
+
+    #[test]
+    fn superseded_before_or_during_reply_never_promotes_or_publishes() -> Result<()> {
+        let history = History::default();
+        let late = streaming(&history);
+        late.lookup(1, 0)?;
+        let active = streaming(&history);
+        active.lookup(9, 0)?;
+        active.begin(9, Bytes::from_static(REQUEST));
+        assert_eq!(active.observe(&[EVENTS, b"a"].concat()).kind, Kind::Sse);
+        let replacement = streaming(&history);
+        replacement.lookup(17, 0)?;
+        replacement.begin(17, Bytes::from_static(REQUEST));
+        late.begin(1, Bytes::from_static(REQUEST));
+        let wire = [EVENTS, b"body"].concat();
+        assert_eq!(late.observe(&wire), Span::RAW);
+        assert_eq!(active.observe(b"bcd"), Span::RAW);
+        assert_eq!(replacement.observe(&wire).kind, Kind::Sse);
+        let anchor = streaming(&history)
+            .lookup(25, 17)?
+            .expect("replacement published");
+        assert_eq!(anchor.reply, "body");
+        Ok(())
+    }
+
+    const GET: &str = "GET /ws HTTP/1.1\r\nHost: example.invalid\r\nConnection: Upgrade\r\n\
+        Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    const SWITCH: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+        Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    const PMD: &str = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+
+    #[test]
+    fn switch_at_every_split_keeps_coalesced_frames_and_later_controls_in_scope() {
+        let frames = b"\x89\x00\x81\x02ok";
+        for (extension, kind) in [("", Kind::Ws), (PMD, Kind::Pmd)] {
+            let request = format!("{GET}{extension}\r\n");
+            let head = format!("{SWITCH}{extension}\r\n");
+            let wire = [head.as_bytes(), frames].concat();
+            for split in 0..=wire.len() {
+                let agent = streaming(&History::default());
+                agent.raw(request.as_bytes());
+                assert_eq!(
+                    agent.observe(&wire[..split]),
+                    Span::new(kind, head.len()..split)
+                );
+                agent.raw(b"\x89\x80mask");
+                assert_eq!(
+                    agent.observe(&wire[split..]),
+                    Span::new(kind, head.len().saturating_sub(split)..wire.len() - split),
+                );
+                agent.raw(b"\x8a\x80mask");
+                assert_eq!(agent.observe(frames), Span::new(kind, 0..frames.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_streams_cannot_resynchronize_on_upgrade_like_bytes() {
+        let request = format!("{GET}\r\n");
+        let accepted = format!("{SWITCH}\r\nframes");
+        for reply in [
+            format!("{SWITCH}{PMD}\r\nframes"),
+            format!("{SWITCH}Sec-WebSocket-Extensions: unknown\r\n\r\nframes"),
+            format!("{SWITCH}Set-Cookie: a=b\r\n\r\nframes"),
+            accepted.replace("s3pP", "xxxx"),
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        ] {
+            let agent = streaming(&History::default());
+            agent.raw(request.as_bytes());
+            assert_eq!(agent.observe(reply.as_bytes()), Span::RAW);
+            agent.raw(request.as_bytes());
+            assert_eq!(agent.observe(accepted.as_bytes()), Span::RAW);
+        }
+        for agent in [socket(&History::default()), streaming(&History::default())] {
+            agent.raw(GET.as_bytes());
+            agent.raw(b"\r\n");
+            agent.raw(request.as_bytes());
+            assert_eq!(agent.observe(accepted.as_bytes()), Span::RAW);
+        }
+        let v2 = socket(&History::default());
+        v2.raw(request.as_bytes());
+        assert_eq!(v2.observe(accepted.as_bytes()), Span::RAW);
+        let pipelined = streaming(&History::default());
+        pipelined.plain(false);
+        pipelined.raw(request.as_bytes());
+        assert_eq!(pipelined.observe(accepted.as_bytes()), Span::RAW);
     }
 }

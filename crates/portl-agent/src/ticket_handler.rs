@@ -217,8 +217,6 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
             .await
             {
                 Ok((preamble, recv)) => {
-                    let delta_session =
-                        (preamble.alpn.as_bytes() == delta::ALPN).then_some(delta_session);
                     let result = match preamble.alpn.as_str() {
                         value
                             if value
@@ -263,43 +261,34 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
                             }
                         }
                         value
-                            if value
-                                == String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1) =>
-                        {
-                            state.metrics.tcp_streams_opened.inc();
-                            match &state.mode {
-                                crate::AgentMode::Listener => {
-                                    tcp_handler::serve_stream(
-                                        connection, session, send, recv, preamble, None,
-                                    )
-                                    .await
-                                }
-                                crate::AgentMode::Gateway { .. } => {
-                                    crate::gateway::serve_stream(
-                                        connection, session, state, send, recv, preamble,
-                                    )
-                                    .await
-                                }
-                            }
-                        }
-                        value
-                            if value.as_bytes() == portl_proto::tcp_v2::ALPN_TCP_V2
-                                || value.as_bytes() == delta::ALPN =>
+                            if value.as_bytes() == portl_proto::tcp_v1::ALPN_TCP_V1
+                                || value.as_bytes() == portl_proto::tcp_v2::ALPN_TCP_V2
+                                || delta::Version::from_alpn(value.as_bytes()).is_some() =>
                         {
                             if let Err(error) = crate::alpn_allowed_in_mode(&state.mode, value) {
                                 connection.close(0x1004u32.into(), error.as_bytes());
                                 Ok(())
                             } else {
                                 state.metrics.tcp_streams_opened.inc();
-                                tcp_handler::serve_stream(
-                                    connection,
-                                    session,
-                                    send,
-                                    recv,
-                                    preamble,
-                                    delta_session.as_deref(),
-                                )
-                                .await
+                                match &state.mode {
+                                    crate::AgentMode::Listener => {
+                                        tcp_handler::serve_stream(
+                                            connection,
+                                            session,
+                                            send,
+                                            recv,
+                                            preamble,
+                                            &delta_session,
+                                        )
+                                        .await
+                                    }
+                                    crate::AgentMode::Gateway { .. } => {
+                                        crate::gateway::serve_stream(
+                                            connection, session, state, send, recv, preamble,
+                                        )
+                                        .await
+                                    }
+                                }
                             }
                         }
                         value

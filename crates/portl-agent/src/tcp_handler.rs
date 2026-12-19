@@ -83,25 +83,27 @@ pub(crate) async fn serve_stream(
     send: SendStream,
     mut recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
-    delta_session: Option<&DeltaSession<'_>>,
+    delta_session: &DeltaSession<'_>,
 ) -> Result<()> {
     if preamble.peer_token != session.peer_token {
         bail!("invalid tcp preamble")
     }
 
-    match (preamble.alpn.as_bytes(), delta_session) {
-        (portl_proto::tcp_v1::ALPN_TCP_V1, None) | (delta::ALPN, Some(_)) => {
-            let body = recv
-                .read_frame::<TcpReqBody>(MAX_TCP_REQ_BYTES)
-                .await?
-                .context("missing tcp request")?;
-            serve_connect(session, send, recv, preamble, body, delta_session).await
-        }
-        (portl_proto::tcp_v2::ALPN_TCP_V2, None) => {
-            serve_v2(connection, session, send, recv, preamble).await
-        }
-        _ => bail!("invalid tcp preamble"),
+    let alpn = preamble.alpn.as_bytes();
+    if alpn == portl_proto::tcp_v2::ALPN_TCP_V2 {
+        return serve_v2(connection, session, send, recv, preamble).await;
     }
+    let delta_stream = if alpn == portl_proto::tcp_v1::ALPN_TCP_V1 {
+        None
+    } else {
+        let version = delta::Version::from_alpn(alpn).context("invalid tcp preamble")?;
+        Some((delta_session, version))
+    };
+    let body = recv
+        .read_frame::<TcpReqBody>(MAX_TCP_REQ_BYTES)
+        .await?
+        .context("missing tcp request")?;
+    serve_connect(session, send, recv, preamble, body, delta_stream).await
 }
 
 async fn serve_v2(
@@ -143,7 +145,7 @@ async fn serve_connect(
     recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
     body: TcpReqBody,
-    delta_session: Option<&DeltaSession<'_>>,
+    delta_stream: Option<(&DeltaSession<'_>, delta::Version)>,
 ) -> Result<()> {
     stream_priority::apply(&send, stream_priority::forward());
     let req = portl_proto::tcp_v1::TcpReq {
@@ -159,12 +161,13 @@ async fn serve_connect(
     }
 
     // Choose once, before the only dial. A busy agent bridges this same stream as TCP.
-    let admission = delta_session.map(|session| session.admit(&DELTA_STREAMS, &DELTA_HISTORIES));
+    let admission = delta_stream
+        .map(|(session, version)| (session.admit(&DELTA_STREAMS, &DELTA_HISTORIES), version));
 
     let tcp = match TcpStream::connect((req.host.as_str(), req.port)).await {
         Ok(tcp) => tcp,
         Err(err) => {
-            let error = if delta_session.is_some() {
+            let error = if delta_stream.is_some() {
                 "tcp connect failed".to_owned()
             } else {
                 err.to_string()
@@ -176,12 +179,25 @@ async fn serve_connect(
     };
 
     audit::tcp_connect(&session, &req.host, req.port);
-    write_ack(&mut send, Ok(admission.as_ref().map(Admission::mode))).await?;
+    write_ack(
+        &mut send,
+        Ok(admission.as_ref().map(|(admission, _)| admission.mode())),
+    )
+    .await?;
     let result = match admission {
-        Some(Admission::Compressed { history, _stream }) => {
-            delta::agent(tcp, send, recv, history.clone(), &req.host, req.port).await
+        Some((Admission::Compressed { history, _stream }, version)) => {
+            delta::agent(
+                tcp,
+                send,
+                recv,
+                history.clone(),
+                &req.host,
+                req.port,
+                version,
+            )
+            .await
         }
-        Some(Admission::Plain) | None => copy_bidirectional_tcp(tcp, send, recv).await,
+        Some((Admission::Plain, _)) | None => copy_bidirectional_tcp(tcp, send, recv).await,
     };
     audit::tcp_disconnect(&session, &req.host, req.port);
     result
@@ -348,12 +364,21 @@ async fn write_listen_ack(
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
     use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
 
-    use portl_proto::tcp_v1::TcpAck;
+    use portl_core::delta::Version;
+    use portl_core::test_util::pair;
+    use portl_core::ticket::schema::{Capabilities, PortRule};
+    use portl_proto::tcp_v1::{TcpAck, TcpReq};
+    use portl_proto::wire::StreamPreamble;
+    use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
 
-    use super::{DeltaMode, DeltaSession, encode_ack};
+    use super::{DeltaMode, DeltaSession, Session, encode_ack, serve_stream};
+    use crate::stream_io::read_postcard_prefix;
 
     #[test]
     fn stream_pressure_selects_plain_without_reserving_a_history() {
@@ -399,6 +424,87 @@ mod tests {
             next.admit(&streams, &histories).mode(),
             DeltaMode::Compressed
         );
+    }
+
+    #[tokio::test]
+    async fn both_delta_versions_enforce_tcp_caps_before_dial() {
+        const TEST_ALPN: &[u8] = b"portl/test-delta-caps";
+        const HOST: &str = "127.0.0.1";
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let target = TcpListener::bind((HOST, 0)).await.unwrap();
+            let port = target.local_addr().unwrap().port();
+            let session = Session {
+                peer_token: [0xa8; 16],
+                caps: Capabilities {
+                    presence: 0b0000_0010,
+                    shell: None,
+                    tcp: Some(vec![PortRule {
+                        host_glob: HOST.to_owned(),
+                        port_min: port - 1,
+                        port_max: port - 1,
+                    }]),
+                    udp: None,
+                    fs: None,
+                    vpn: None,
+                    meta: None,
+                    unix: None,
+                },
+                ticket_id: [0; 16],
+                ticket_chain_ids: Vec::new(),
+                caller_endpoint_id: [0; 32],
+                ticket_issuer_id: [0; 32],
+                ticket_holder_id: None,
+                bearer: None,
+            };
+            let (client, server) = pair().await.unwrap();
+            server.inner().set_alpns(vec![TEST_ALPN.to_vec()]);
+            let (client, server) =
+                tokio::join!(client.inner().connect(server.addr(), TEST_ALPN), async {
+                    server.inner().accept().await.unwrap().await.unwrap()
+                },);
+            let client = client.unwrap();
+            let delta_session = DeltaSession::default();
+            for version in [Version::V2, Version::V3] {
+                let (mut send, mut recv) = client.open_bi().await.unwrap();
+                let req = TcpReq {
+                    preamble: StreamPreamble {
+                        peer_token: session.peer_token,
+                        alpn: String::from_utf8_lossy(version.alpn()).into_owned(),
+                    },
+                    host: HOST.to_owned(),
+                    port,
+                };
+                send.write_all(&postcard::to_stdvec(&req).unwrap())
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+                let (send, server_recv) = server.accept_bi().await.unwrap();
+                let (preamble, server_recv) =
+                    read_postcard_prefix(server_recv, 1024).await.unwrap();
+                serve_stream(
+                    server.clone(),
+                    session.clone(),
+                    send,
+                    server_recv,
+                    preamble,
+                    &delta_session,
+                )
+                .await
+                .unwrap();
+                let bytes = recv.read_to_end(1024).await.unwrap();
+                let (ack, tail) = postcard::take_from_bytes::<TcpAck>(&bytes).unwrap();
+                assert!(!ack.ok);
+                assert_eq!(
+                    ack.error.as_deref(),
+                    Some("destination not permitted by ticket")
+                );
+                assert!(tail.is_empty(), "rejected ACK must not carry a mode byte");
+                assert!(poll_fn(|cx| Poll::Ready(target.poll_accept(cx).is_pending())).await);
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

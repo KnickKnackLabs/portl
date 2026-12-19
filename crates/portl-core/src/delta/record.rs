@@ -3,8 +3,10 @@
 //! head and body. Its guard covers every byte except the guard itself.
 //! `H` and `W` carry `head_len:u16, seq:u64, base:u64, keep:u32, len:u32,
 //! sum:u64, payload_len:u32, guard:u64`, then the original head and zstd payload.
-//! The guard covers the tag, fields before it and head; the codec checks the
-//! reconstructed body. QUIC authenticates the stream. A zero tag precedes FIN.
+//! V3 `M` uses the same fields with a literal, possibly empty suffix of an
+//! unmasked, still-deflated WebSocket payload. Its sequence is separate from `W`.
+//! The guard covers the tag, fields before it and head; the body checksum covers
+//! the reconstructed bytes. QUIC authenticates the stream. A zero tag precedes FIN.
 
 use std::time::Instant;
 
@@ -17,19 +19,23 @@ use xxhash_rust::xxh64::Xxh64;
 use super::codec::{self, Anchor, Encoded};
 use super::history::Exchange;
 use super::upload::{self, Upload, UploadReader};
-use super::{MAX_BODY, MAX_HEAD, Stats};
+use super::{MAX_BODY, MAX_HEAD, Stats, Version};
+
+mod masked;
 
 const END: u8 = 0;
 const RAW: u8 = b'R';
 const PLAIN: u8 = b'P';
 const HTTP: u8 = b'H';
 const WS: u8 = b'W';
+const MASKED: u8 = b'M';
 const MAX_RAW: usize = 64 * 1024;
 pub(super) const RAW_OVERHEAD: usize = 5;
 pub(super) const PLAIN_OVERHEAD: usize = 15;
 const PLAIN_GUARD: usize = PLAIN_OVERHEAD - 8;
 pub(super) const COMPRESSED_OVERHEAD: usize = 47;
 const GUARD_OFFSET: usize = COMPRESSED_OVERHEAD - 8;
+static CPU: Semaphore = Semaphore::const_new(2);
 
 #[derive(Default)]
 struct Timing {
@@ -38,8 +44,8 @@ struct Timing {
 }
 
 fn small_work(body: usize, anchor: Option<&Anchor>) -> bool {
-    // Charge both input and output, plus the entire possible dictionary.
-    2 * body + anchor.map_or(0, |a| a.body.len() + a.reply.len()) <= 32 * 1024
+    // Bound the larger side of the transform plus the full possible dictionary.
+    body + anchor.map_or(0, |a| a.body.len() + a.reply.len()) <= 8 * 1024
 }
 
 // A tiny delta can still require a full dictionary or a large decode window.
@@ -49,11 +55,8 @@ async fn compute<T: Send + 'static>(
     inline: bool,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(T, Timing)> {
-    static CPU: Semaphore = Semaphore::const_new(2);
     let queued = Instant::now();
-    let permit = CPU.acquire().await?;
     let run = move || {
-        let _permit = permit;
         let start = Instant::now();
         let result = work()?;
         let timing = Timing {
@@ -65,9 +68,13 @@ async fn compute<T: Send + 'static>(
     if inline {
         return run();
     }
-    tokio::task::spawn_blocking(run)
-        .await
-        .context("delta worker stopped")?
+    let permit = CPU.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run()
+    })
+    .await
+    .context("delta worker stopped")?
 }
 
 fn guard(fields: &[u8], head: &[u8]) -> u64 {
@@ -211,6 +218,8 @@ impl Drop for Attempts {
                 attempted_raw_bytes = self.stats.raw_bytes,
                 independent = self.stats.independent,
                 deltas = self.stats.deltas,
+                masked_seeds = self.stats.masked_seeds,
+                masked_reused_bytes = self.stats.masked_reused_bytes,
             );
         }
     }
@@ -221,15 +230,22 @@ pub(super) async fn encode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     exchange: &Exchange,
 ) -> Result<Stats> {
-    let mut reader = UploadReader::new(reader).with_upgrade(exchange.upgrade.clone());
+    let mut reader = UploadReader::new(reader)
+        .with_version(exchange.version)
+        .with_upgrade(exchange.upgrade.clone());
     let mut attempts = Attempts::default();
     let stats = &mut attempts.stats;
     let mut ws = None;
+    let mut pmd = None;
     while let Some(upload) = reader.next().await? {
         tokio::task::consume_budget().await;
         let (tag, head, body, seq, anchor) = match upload {
             Upload::Raw(bytes) => {
                 write_raw(writer, exchange, stats, &[], &bytes).await?;
+                continue;
+            }
+            Upload::Masked { head, body } => {
+                masked::write(writer, stats, &mut pmd, &head, body).await?;
                 continue;
             }
             Upload::PlainHttp { head } => {
@@ -305,14 +321,13 @@ pub(super) async fn encode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(attempts.stats)
 }
 
-// Lengths are checked at the call sites. Read into spare capacity without
-// zero-filling the buffer or consuming a byte of the following record.
+// Append exactly len bytes into spare capacity without zero-filling or consuming
+// a byte of the following record. Lengths are checked at the call sites.
 async fn read_part<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
     len: usize,
 ) -> Result<()> {
-    buf.clear();
     buf.reserve(len);
     let mut dst = buf.limit(len);
     while dst.has_remaining_mut() {
@@ -355,7 +370,27 @@ async fn read_plain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_compressed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+async fn inflate(
+    encoded: Encoded,
+    anchor: Option<Anchor>,
+    ws_head: Option<Bytes>,
+) -> Result<(Bytes, Bytes)> {
+    // Only single-segment frames tie their window to the checked output size.
+    let inline = small_work(encoded.len as usize, anchor.as_ref())
+        && encoded
+            .payload
+            .get(4)
+            .is_some_and(|flags| flags & 0x20 != 0);
+    let (decoded, _) = compute(inline, move || {
+        let body = codec::decode(&encoded, anchor.as_ref())?;
+        let wire = wire_body(ws_head.as_deref(), body.clone())?;
+        Ok((body, wire))
+    })
+    .await?;
+    Ok(decoded)
+}
+
+async fn read_framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     tag: u8,
     reader: &mut R,
     writer: &mut W,
@@ -374,14 +409,24 @@ async fn read_compressed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let sum = fields.get_u64();
     let payload_len = fields.get_u32() as usize;
     let check = fields.get_u64();
-    ensure!(
-        (1..=MAX_HEAD).contains(&head_len)
-            && (tag == HTTP || matches!(head_len, 6 | 8 | 14))
-            && len as usize <= MAX_BODY
-            && payload_len > 0
-            && payload_len < (len as usize).saturating_sub(COMPRESSED_OVERHEAD),
-        "invalid compressed record lengths"
-    );
+    if tag == MASKED {
+        masked::validate(head_len, base, keep, len, payload_len, ws.as_ref())?;
+    } else {
+        ensure!(
+            (1..=MAX_HEAD).contains(&head_len)
+                && (tag == HTTP || matches!(head_len, 6 | 8 | 14))
+                && len as usize <= MAX_BODY
+                && payload_len > 0
+                && payload_len < (len as usize).saturating_sub(COMPRESSED_OVERHEAD),
+            "invalid compressed record lengths"
+        );
+    }
+    if tag != HTTP {
+        ensure!(
+            seq == next_ws(ws.as_ref())?,
+            "unexpected WebSocket sequence"
+        );
+    }
     let mut head = BytesMut::new();
     read_part(reader, &mut head, head_len).await?;
     let head = head.freeze();
@@ -391,39 +436,26 @@ async fn read_compressed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     );
     if tag == HTTP {
         ensure!(upload::valid_http(&head, len as usize), "invalid HTTP head");
-    } else {
-        ensure!(
-            seq == next_ws(ws.as_ref())?,
-            "unexpected WebSocket sequence"
-        );
     }
-    let mut payload = BytesMut::new();
-    read_part(reader, &mut payload, payload_len).await?;
-    let encoded = Encoded {
-        base,
-        keep,
-        len,
-        sum,
-        payload: payload.freeze(),
-    };
-    let anchor = if tag == HTTP {
-        exchange.lookup(seq, base)?
+    let (body, wire) = if tag == MASKED {
+        masked::read(reader, &head, ws.take(), keep, payload_len, sum).await?
     } else {
-        ws.clone()
+        let mut payload = BytesMut::new();
+        read_part(reader, &mut payload, payload_len).await?;
+        let encoded = Encoded {
+            base,
+            keep,
+            len,
+            sum,
+            payload: payload.freeze(),
+        };
+        let anchor = if tag == HTTP {
+            exchange.lookup(seq, base)?
+        } else {
+            ws.take()
+        };
+        inflate(encoded, anchor, (tag == WS).then(|| head.clone())).await?
     };
-    let ws_head = (tag == WS).then(|| head.clone());
-    // Only single-segment frames tie their window to the checked output size.
-    let inline = small_work(len as usize, anchor.as_ref())
-        && encoded
-            .payload
-            .get(4)
-            .is_some_and(|flags| flags & 0x20 != 0);
-    let ((body, wire), _) = compute(inline, move || {
-        let body = codec::decode(&encoded, anchor.as_ref())?;
-        let wire = wire_body(ws_head.as_deref(), body.clone())?;
-        Ok((body, wire))
-    })
-    .await?;
     // Nothing, including the original header, is dispatched until the entire
     // request and its mask have been checked. Never retry a partial write.
     if tag == HTTP {
@@ -442,6 +474,7 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut raw = BytesMut::new();
     let mut ws = None;
+    let mut pmd = None;
     loop {
         tokio::task::consume_budget().await;
         match reader.read_u8().await? {
@@ -452,13 +485,17 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             RAW => {
                 let len = reader.read_u32().await? as usize;
                 ensure!((1..=MAX_RAW).contains(&len), "invalid raw record length");
+                raw.clear();
                 read_part(&mut reader, &mut raw, len).await?;
-                exchange.bypass();
+                exchange.raw(&raw);
                 writer.write_all(&raw).await?;
             }
             PLAIN => read_plain(&mut reader, writer, exchange).await?,
             tag @ (HTTP | WS) => {
-                read_compressed(tag, &mut reader, writer, exchange, &mut ws).await?;
+                read_framed(tag, &mut reader, writer, exchange, &mut ws).await?;
+            }
+            MASKED if exchange.version == Version::V3 => {
+                read_framed(MASKED, &mut reader, writer, exchange, &mut pmd).await?;
             }
             _ => bail!("unknown delta record"),
         }

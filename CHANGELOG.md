@@ -5,6 +5,16 @@ All notable changes land here. This project follows
 
 ## Unreleased
 
+### Changed
+
+- Loopback TCP forwards using `/delta` now prefer v3 when the agent
+  advertises it. V3 can compress eligible cleartext SSE and WebSocket
+  replies without waiting for another event, and can reuse matching bytes
+  in supported `permessage-deflate` uploads without changing application
+  bytes. Already content-encoded SSE and TLS stay uncompressed. Existing
+  `/delta` commands still work with v2 agents or fall back to ordinary TCP
+  when delta is unavailable.
+
 ## 0.16.1 — 2026-11-21
 
 ### Added

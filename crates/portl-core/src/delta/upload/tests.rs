@@ -1,11 +1,11 @@
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Chain, duplex};
 use tokio::time::timeout;
 
 use super::{
-    MAX_BODY, MAX_HEAD, RAW_CHUNK, UpgradeObserver, Upload, UploadReader, mask, valid_http,
-    valid_plain_http,
+    MAX_BODY, MAX_HEAD, MAX_MASKED, MIN_MASKED, Negotiated, RAW_CHUNK, UpgradeObserver, Upload,
+    UploadReader, Version, mask, mask_pmd, upgrade_request, valid_http, valid_plain_http,
 };
 
 const UPGRADE: &[u8] = b"GET /v1/responses HTTP/1.1\r\nHost: example.org\r\n\
@@ -362,6 +362,7 @@ async fn ws_controls_fragments_and_binary_stay_raw_between_text_frames() {
                     reconstructed.extend(masked);
                     text += 1;
                 }
+                Upload::Masked { .. } => panic!("v2 emitted a PMD frame"),
                 Upload::Http { .. } | Upload::PlainHttp { .. } => panic!("WS was treated as HTTP"),
             }
         }
@@ -393,12 +394,16 @@ async fn extension_offers_bad_frames_and_incomplete_frames_are_opaque() {
     }
 }
 
+fn with_field(head: &[u8], field: &str) -> Vec<u8> {
+    [&head[..head.len() - 2], field.as_bytes(), b"\r\n\r\n"].concat()
+}
+
+fn with_extension(head: &[u8], value: &str) -> Vec<u8> {
+    with_field(head, &format!("Sec-WebSocket-Extensions: {value}"))
+}
+
 fn offer() -> Vec<u8> {
-    [
-        &UPGRADE[..UPGRADE.len() - 2],
-        b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
-    ]
-    .concat()
+    with_extension(UPGRADE, "permessage-deflate")
 }
 
 #[tokio::test]
@@ -464,6 +469,335 @@ async fn unknown_rejected_or_accepted_extension_stays_raw() {
     }
 }
 
+const NO_CONTEXT: &str = "permessage-deflate; client_no_context_takeover";
+const MASK_KEY: [u8; 4] = [1, 2, 3, 4];
+
+fn masked_head(first: u8, n: usize) -> Vec<u8> {
+    let mut head = vec![first];
+    if n < 126 {
+        head.push(0x80 | u8::try_from(n).unwrap());
+    } else if let Ok(short) = u16::try_from(n) {
+        head.push(0xfe);
+        head.extend(short.to_be_bytes());
+    } else {
+        head.push(0xff);
+        head.extend((n as u64).to_be_bytes());
+    }
+    head.extend(MASK_KEY);
+    head
+}
+
+fn frame(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut frame = masked_head(first, body.len());
+    frame.extend(body.iter().enumerate().map(|(i, b)| b ^ MASK_KEY[i % 4]));
+    frame
+}
+
+// Non-final DEFLATE stored blocks followed by the sync flush marker with
+// its final four bytes stripped, as required by permessage-deflate.
+fn stored_text(mut len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(len + 5 * len.div_ceil(usize::from(u16::MAX)) + 1);
+    while len != 0 {
+        let n = u16::try_from(len).unwrap_or(u16::MAX);
+        bytes.push(0);
+        bytes.extend(n.to_le_bytes());
+        bytes.extend((!n).to_le_bytes());
+        bytes.resize(bytes.len() + usize::from(n), b'a');
+        len -= usize::from(n);
+    }
+    bytes.push(0);
+    bytes
+}
+
+async fn upgraded<'a, R: AsyncRead + Unpin>(
+    request: &'a [u8],
+    reply: &[u8],
+    stream: R,
+) -> UploadReader<Chain<&'a [u8], R>> {
+    let observer = UpgradeObserver::default();
+    let mut reader = UploadReader::new(request.chain(stream))
+        .with_version(Version::V3)
+        .with_upgrade(observer.clone());
+    let Some(Upload::Raw(head)) = reader.next().await.unwrap() else {
+        panic!("expected an untouched upgrade request");
+    };
+    assert_eq!(head, request);
+    observer.observe(reply);
+    reader
+}
+
+async fn expect_raw<R: AsyncRead + Unpin>(reader: &mut UploadReader<R>, mut wire: &[u8]) {
+    while !wire.is_empty() {
+        let Some(Upload::Raw(bytes)) = reader.next().await.unwrap() else {
+            panic!("expected an untouched frame or frame fragment");
+        };
+        assert!(!bytes.is_empty() && wire.starts_with(&bytes));
+        wire = &wire[bytes.len()..];
+    }
+}
+
+async fn expect_hello<R: AsyncRead + Unpin>(reader: &mut UploadReader<R>) {
+    let Some(Upload::Ws { head, body }) = reader.next().await.unwrap() else {
+        panic!("expected an ordinary uncompressed text frame");
+    };
+    assert_eq!(head, HELLO[..6]);
+    assert_eq!(body, "Hello");
+}
+
+async fn expect_masked<R: AsyncRead + Unpin>(reader: &mut UploadReader<R>, payload: &[u8]) {
+    let Some(Upload::Masked { head, body }) = reader.next().await.unwrap() else {
+        panic!("expected an unmasked but still deflated payload");
+    };
+    assert_eq!(head, masked_head(0xc1, payload.len()));
+    assert_eq!(body, payload);
+}
+
+#[test]
+fn selected_pmd_and_subprotocol_match_one_offer_at_every_head_split() {
+    let request = with_field(
+        &with_extension(
+            UPGRADE,
+            "other, permessage-deflate; server_max_window_bits=10, \
+             permessage-deflate; server_max_window_bits=14; client_max_window_bits",
+        ),
+        "Sec-WebSocket-Protocol: chat, realtime",
+    );
+    let reply = with_field(
+        &with_extension(
+            SWITCHING,
+            "permessage-deflate; client_max_window_bits=\"15\"; server_max_window_bits=12; \
+             server_no_context_takeover; client_no_context_takeover",
+        ),
+        "Sec-WebSocket-Protocol: realtime",
+    );
+    for split in 0..reply.len() {
+        let mut switch = upgrade_request(&request).unwrap();
+        assert_eq!(switch.observe(&reply[..split]), None);
+        assert_eq!(
+            switch.observe(&[&reply[split..], b"\xc1\x02ab"].concat()),
+            Some((
+                reply.len() - split,
+                Negotiated::Pmd {
+                    client_no_context_takeover: true
+                }
+            ))
+        );
+    }
+    let request = with_extension(UPGRADE, "unrecognized");
+    assert_eq!(
+        upgrade_request(&request).unwrap().observe(SWITCHING),
+        Some((SWITCHING.len(), Negotiated::Plain))
+    );
+}
+
+#[test]
+fn malformed_offers_and_requests_with_surplus_data_never_arm() {
+    for request in [
+        [UPGRADE, HELLO].concat(),
+        with_field(UPGRADE, "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="),
+        with_field(UPGRADE, "Sec-WebSocket-Protocol: chat, chat"),
+        with_field(UPGRADE, "Content-Length: 1"),
+        with_field(UPGRADE, "Transfer-Encoding: chunked"),
+        with_extension(UPGRADE, "permessage-deflate; server_max_window_bits"),
+        with_extension(UPGRADE, "permessage-deflate; client_max_window_bits=08"),
+        with_extension(UPGRADE, "permessage-deflate; unknown=12"),
+        with_extension(UPGRADE, "permessage-deflate,"),
+        with_extension(UPGRADE, "permessage-deflate;client_no_context_takeover=1"),
+    ] {
+        assert!(upgrade_request(&request).is_none());
+    }
+}
+
+#[tokio::test]
+async fn wrong_accept_unknown_extensions_and_sensitive_or_ambiguous_switches_stay_raw() {
+    let offer = offer();
+    let wrong = str::from_utf8(SWITCHING).unwrap().replace("s3pP", "A3pP");
+    for reply in [
+        wrong.into_bytes(),
+        with_field(SWITCHING, "Sec-WebSocket-Protocol: unoffered"),
+        with_field(
+            SWITCHING,
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        ),
+        with_field(SWITCHING, "Content-Length: 0"),
+        with_field(SWITCHING, "Set-Cookie: name=value"),
+        with_field(SWITCHING, "X-Session-Id: test"),
+        with_field(SWITCHING, "Transfer-Encoding: chunked"),
+        with_extension(SWITCHING, "unknown"),
+        with_extension(SWITCHING, "permessage-deflate, other"),
+        with_extension(SWITCHING, "permessage-deflate; client_max_window_bits=15"),
+        with_extension(SWITCHING, "permessage-deflate; server_max_window_bits=16"),
+        with_extension(
+            SWITCHING,
+            "permessage-deflate; client_no_context_takeover=1",
+        ),
+        with_extension(SWITCHING, "permessage-deflate; unknown"),
+        with_extension(
+            SWITCHING,
+            &format!("{NO_CONTEXT}; client_no_context_takeover"),
+        ),
+    ] {
+        let mut reader = upgraded(&offer, &reply, HELLO.chain(HELLO)).await;
+        assert_eq!(raw_bytes(&mut reader).await, [HELLO, HELLO].concat());
+    }
+    let reply = with_extension(SWITCHING, NO_CONTEXT);
+    for request in [
+        UPGRADE.to_vec(),
+        with_extension(UPGRADE, "other"),
+        with_extension(UPGRADE, "permessage-deflate; server_no_context_takeover"),
+        with_extension(UPGRADE, "permessage-deflate; server_max_window_bits=12"),
+    ] {
+        let mut reader = upgraded(&request, &reply, HELLO).await;
+        assert_eq!(raw_bytes(&mut reader).await, HELLO);
+    }
+}
+
+#[tokio::test]
+async fn v3_requires_confirmation_before_any_frame_even_without_an_offer() {
+    let mut reader = upgraded(UPGRADE, SWITCHING, HELLO).await;
+    expect_hello(&mut reader).await;
+    let mut reader = upgraded(UPGRADE, &[], HELLO).await;
+    assert_eq!(raw_bytes(&mut reader).await, HELLO);
+    let early = [UPGRADE, HELLO].concat();
+    let mut reader = UploadReader::new(early.as_slice())
+        .with_version(Version::V3)
+        .with_upgrade(UpgradeObserver::default());
+    assert_eq!(raw_bytes(&mut reader).await, early);
+}
+
+#[tokio::test]
+async fn mixed_deflate_frames_preserve_exact_boundaries_and_use_both_text_paths() {
+    let request = offer();
+    let reply = with_extension(SWITCHING, NO_CONTEXT);
+    let payload = stored_text(MIN_MASKED - 6);
+    let eligible = frame(0xc1, &payload);
+    let other = [
+        frame(0xc1, &stored_text(MIN_MASKED - 7)),
+        frame(0xc2, &payload),
+        frame(0x41, &payload[..12]),
+        frame(0x89, b"ping"),
+        frame(0x00, &payload[12..16]),
+        frame(0x8a, b"pong"),
+        frame(0x80, &payload[16..]),
+        frame(0xc1, &stored_text(MAX_MASKED)),
+    ]
+    .concat();
+    let wire = [HELLO, &eligible, &other, HELLO, &eligible].concat();
+    for split in [1, HELLO.len() + 3, HELLO.len() + 9, wire.len() - 1] {
+        let (a, b) = wire.split_at(split);
+        let mut reader = upgraded(&request, &reply, a.chain(b)).await;
+        expect_hello(&mut reader).await;
+        expect_masked(&mut reader, &payload).await;
+        expect_raw(&mut reader, &other).await;
+        expect_hello(&mut reader).await;
+        expect_masked(&mut reader, &payload).await;
+        assert!(reader.next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn only_a_confirmed_v3_no_context_reply_can_promote_compressed_frames() {
+    let request = with_extension(UPGRADE, NO_CONTEXT);
+    let reply = with_extension(SWITCHING, "permessage-deflate; server_no_context_takeover");
+    let compressed = frame(0xc1, &stored_text(MIN_MASKED));
+    let wire = [&compressed[..], HELLO].concat();
+    let mut reader = upgraded(&request, &reply, wire.as_slice()).await;
+    expect_raw(&mut reader, &compressed).await;
+    expect_hello(&mut reader).await;
+
+    let observer = UpgradeObserver::default();
+    let mut reader =
+        UploadReader::new(request.as_slice().chain(wire.as_slice())).with_upgrade(observer.clone());
+    expect_raw(&mut reader, &request).await;
+    observer.observe(&with_extension(SWITCHING, NO_CONTEXT));
+    assert_eq!(raw_bytes(&mut reader).await, wire);
+}
+
+#[tokio::test]
+async fn invalid_rsv_opcode_mask_or_fragment_chain_disables_later_frames() {
+    let request = offer();
+    let reply = with_extension(SWITCHING, NO_CONTEXT);
+    for invalid in [
+        frame(0xc9, b"ping"),
+        frame(0xa1, b"reserved"),
+        frame(0x83, b"reserved"),
+        frame(0x80, b"orphan"),
+        frame(0x09, b"fragment"),
+        frame(0x89, &[0; 126]),
+        [frame(0x41, b"data"), frame(0xc0, b"bad continuation")].concat(),
+        [frame(0x01, b"data"), frame(0x81, b"new text")].concat(),
+        vec![0x81, 0x01, b'x'],
+    ] {
+        let mut reader = upgraded(&request, &reply, invalid.as_slice().chain(HELLO)).await;
+        assert_eq!(
+            raw_bytes(&mut reader).await,
+            [invalid.as_slice(), HELLO].concat()
+        );
+    }
+    let invalid = frame(0xc1, &stored_text(128));
+    let mut reader = upgraded(&request, SWITCHING, invalid.as_slice().chain(HELLO)).await;
+    assert_eq!(
+        raw_bytes(&mut reader).await,
+        [invalid.as_slice(), HELLO].concat()
+    );
+}
+
+#[tokio::test]
+async fn stalled_or_truncated_pmd_preserves_original_mask_and_resumes_at_next_boundary() {
+    let request = offer();
+    let reply = with_extension(SWITCHING, NO_CONTEXT);
+    let payload = stored_text(MIN_MASKED);
+    let wire = frame(0xc1, &payload);
+    let (first, rest) = wire.split_at(9000);
+    let mut truncated = upgraded(&request, &reply, first).await;
+    assert_eq!(raw_bytes(&mut truncated).await, first);
+
+    let (mut writer, socket) = duplex(2 * wire.len());
+    writer.write_all(first).await.unwrap();
+    let mut reader = upgraded(&request, &reply, socket).await;
+    timeout(Duration::from_millis(150), expect_raw(&mut reader, first))
+        .await
+        .expect("PMD waited for the ordinary text body deadline");
+    writer.write_all(rest).await.unwrap();
+    writer.write_all(&wire).await.unwrap();
+    expect_raw(&mut reader, rest).await;
+    expect_masked(&mut reader, &payload).await;
+}
+
+#[test]
+fn pmd_mask_rejects_wrong_flags_nonminimal_lengths_and_out_of_range_without_mutation() {
+    for size in [MIN_MASKED, 65_535, 65_536, MAX_MASKED] {
+        let head = masked_head(0xc1, size);
+        let mut body = vec![0x55; size];
+        assert!(mask(&head, &mut body).is_err());
+        mask_pmd(&head, &mut body).unwrap();
+        assert!(
+            body.iter()
+                .enumerate()
+                .all(|(i, &b)| b == 0x55 ^ MASK_KEY[i % 4])
+        );
+    }
+    for size in [MIN_MASKED - 1, MAX_MASKED + 1] {
+        let mut body = vec![0x55; size];
+        assert!(mask_pmd(&masked_head(0xc1, size), &mut body).is_err());
+        assert!(body.iter().all(|&b| b == 0x55));
+    }
+    let mut body = vec![0x55; MIN_MASKED];
+    for head in [
+        masked_head(0x81, MIN_MASKED),
+        masked_head(0x41, MIN_MASKED),
+        masked_head(0xc2, MIN_MASKED),
+        masked_head(0xc1, MIN_MASKED + 1),
+        vec![0xc1, 0x7e, 0x40, 0, 1, 2, 3, 4],
+        vec![0xc1, 0xfe, 0x40, 0, 1, 2, 3],
+        vec![0xc1, 0xfe, 0x40, 0, 1, 2, 3, 4, 5],
+        vec![0xc1, 0xff, 0, 0, 0, 0, 0, 0, 0x40, 0, 1, 2, 3, 4],
+    ] {
+        assert!(mask_pmd(&head, &mut body).is_err());
+        assert!(body.iter().all(|&b| b == 0x55));
+    }
+}
+
 #[test]
 fn mask_checks_arity_opcode_and_minimal_lengths_before_changing_bytes() {
     for head in [
@@ -481,24 +815,13 @@ fn mask_checks_arity_opcode_and_minimal_lengths_before_changing_bytes() {
         assert_eq!(&body, b"Hello");
     }
     for n in [0_usize, 1, 125, 126, 65_535, 65_536] {
-        let mut head = vec![0x81];
-        if n < 126 {
-            head.push(0x80 | u8::try_from(n).unwrap());
-        } else if let Ok(short) = u16::try_from(n) {
-            head.push(0xfe);
-            head.extend(short.to_be_bytes());
-        } else {
-            head.push(0xff);
-            head.extend((n as u64).to_be_bytes());
-        }
-        let key = [1, 2, 3, 4];
-        head.extend(key);
+        let head = masked_head(0x81, n);
         let mut body = vec![b'!'; n];
         mask(&head, &mut body).unwrap();
         assert!(
             body.iter()
                 .enumerate()
-                .all(|(i, &b)| b == b'!' ^ key[i % 4])
+                .all(|(i, &b)| b == b'!' ^ MASK_KEY[i % 4])
         );
     }
 }

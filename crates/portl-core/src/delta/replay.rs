@@ -17,7 +17,7 @@ use futures_util::future::try_join_all;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
 
 use super::history::Exchange;
-use super::{History, codec, record, upload};
+use super::{History, Version, codec, record, upload};
 
 const UPGRADE: &[u8] = b"GET /v1/responses HTTP/1.1\r\nHost: example.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 // Empty, masked client ping. Like the upgrade, this is a separate R record.
@@ -463,8 +463,8 @@ async fn concurrent(sessions: &[Vec<Turn>], path: Path) -> Result<Vec<Sample>> {
         transfer(
             messages,
             path,
-            Exchange::new(client.clone(), "example.invalid", 8317),
-            Exchange::new(agent.clone(), "example.invalid", 8317),
+            Exchange::new(client.clone(), "example.invalid", 8317, Version::V2),
+            Exchange::new(agent.clone(), "example.invalid", 8317, Version::V2),
         )
     }))
     .await?;

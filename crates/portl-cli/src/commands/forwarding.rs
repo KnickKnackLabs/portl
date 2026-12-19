@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use iroh::endpoint::{ClosedStream, Connection, ConnectionError, ReadError, WriteError};
 use portl_core::delta;
 use portl_core::net::PeerSession;
-use portl_core::net::tcp_client::{DeltaMode, TcpForwardStats, TcpRequestRejected, open_delta_tcp};
+use portl_core::net::tcp_client::{
+    DeltaMode, TcpForwardStats, TcpRequestRejected, delta_version, open_delta_tcp,
+};
 use portl_core::net::{
     LocalUdpForwardHandle, LocalUnixForwardListener, UnixListenControl,
     bind_local_forward_listener, bind_local_unix_listener, open_tcp, open_udp, open_unix,
@@ -565,6 +567,7 @@ struct ForwardStartOptions {
 const MAX_DELTA_STREAMS: usize = 64;
 
 struct DeltaPeer {
+    version: delta::Version,
     history: delta::History,
     streams: Semaphore,
 }
@@ -582,14 +585,16 @@ impl ForwardPeer {
     fn new(connected: &ConnectedPeer, generation: u64, wants_delta: bool) -> Self {
         let delta = if !wants_delta {
             None
-        } else if connected.session.supports_alpn(delta::ALPN) {
+        } else if let Some(version) = delta_version(&connected.session) {
             tracing::info!(
                 target: "portl_delta",
                 event = "portl.delta.discovery",
                 mode = "delta",
                 reason = "advertised",
+                version = version.number(),
             );
             Some(Arc::new(DeltaPeer {
+                version,
                 history: delta::History::default(),
                 streams: Semaphore::new(MAX_DELTA_STREAMS),
             }))
@@ -627,6 +632,7 @@ struct DeltaTrace<'a> {
     started: Instant,
     phase: &'static str,
     mode: &'static str,
+    version: Option<delta::Version>,
 }
 
 impl DeltaTrace<'_> {
@@ -655,6 +661,7 @@ impl DeltaTrace<'_> {
             event = "portl.delta.open",
             mode,
             reason,
+            version = self.version.map(delta::Version::number),
             path = self.path(),
             duration_ms = self.duration_ms(),
         );
@@ -677,6 +684,7 @@ impl DeltaTrace<'_> {
                 phase = self.phase,
                 mode = self.mode,
                 reason,
+                version = self.version.map(delta::Version::number),
                 path = self.path(),
                 duration_ms = self.duration_ms(),
             );
@@ -687,6 +695,7 @@ impl DeltaTrace<'_> {
                 phase = self.phase,
                 mode = self.mode,
                 reason,
+                version = self.version.map(delta::Version::number),
                 path = self.path(),
                 duration_ms = self.duration_ms(),
             );
@@ -820,6 +829,7 @@ async fn forward_resilient_tcp_client(
         started: Instant::now(),
         phase: "peer_wait",
         mode: "none",
+        version: None,
     });
     let result = bridge_tcp(
         local,
@@ -854,9 +864,17 @@ async fn bridge_tcp(
         && let Ok(permit) = state.streams.try_acquire()
     {
         log.mode = "delta";
+        let version = state.version;
+        log.version = Some(version);
         let (send, recv, mode) = network_lifecycle::stream_setup(
             "delta TCP forward setup",
-            open_delta_tcp(&peer.connection, &peer.session, remote_host, remote_port),
+            open_delta_tcp(
+                &peer.connection,
+                &peer.session,
+                remote_host,
+                remote_port,
+                version,
+            ),
         )
         .await?;
         if mode == DeltaMode::Compressed {
@@ -868,12 +886,14 @@ async fn bridge_tcp(
                 state.history.clone(),
                 remote_host,
                 remote_port,
+                version,
             )
             .await?;
             tracing::info!(
                 target: "portl_delta",
                 event = "portl.delta.close",
                 mode = "delta",
+                version = version.number(),
                 path = log.path(),
                 duration_ms = log.duration_ms(),
                 upstream_bytes = stats.upstream_bytes,
@@ -882,6 +902,11 @@ async fn bridge_tcp(
                 independent = stats.independent,
                 deltas = stats.deltas,
                 raw_bytes = stats.raw_bytes,
+                download_framed_bytes = stats.download_framed_bytes,
+                download_compressed_bytes = stats.download_compressed_bytes,
+                download_records = stats.download_records,
+                masked_seeds = stats.masked_seeds,
+                masked_reused_bytes = stats.masked_reused_bytes,
             );
             return Ok(TcpForwardStats {
                 upstream_bytes: stats.upstream_bytes,
@@ -913,6 +938,7 @@ async fn bridge_tcp(
             event = "portl.delta.close",
             mode = "tcp",
             reason,
+            version = log.version.map(delta::Version::number),
             path = log.path(),
             duration_ms = log.duration_ms(),
             upstream_bytes,
@@ -1299,6 +1325,7 @@ mod tests {
 
     use super::ForwardingArgs;
     use crate::commands::peer_resolve::ConnectedPeer;
+    use portl_core::delta::{self, Version};
     use portl_core::net::PeerSession;
     use portl_core::test_util::pair;
     use portl_core::ticket::schema::{Capabilities, ShellCaps};
@@ -1332,10 +1359,20 @@ mod tests {
         assert_eq!(plan.unix.len(), 2);
     }
 
+    fn advertise_delta(peer: &mut ConnectedPeer, version: Version) {
+        // Older ALPN first: discovery prefers v3 regardless of advertised order.
+        peer.session.supported_alpns =
+            vec![String::from_utf8_lossy(Version::V2.alpn()).into_owned()];
+        if version == Version::V3 {
+            peer.session
+                .supported_alpns
+                .push(String::from_utf8_lossy(Version::V3.alpn()).into_owned());
+        }
+    }
+
     #[tokio::test]
     async fn delta_selection_is_per_listener_and_per_peer_without_replay() {
         use crate::commands::tcp::parse_local_spec;
-        use portl_core::delta::ALPN;
         use tokio::io::AsyncReadExt;
 
         let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1358,7 +1395,7 @@ mod tests {
         finish_connected_test_peer(old, server).await;
 
         let (mut first, server) = echo_test_peer().await;
-        first.session.supported_alpns = vec![String::from_utf8_lossy(ALPN).into_owned()];
+        advertise_delta(&mut first, Version::V3);
         runtime.reconnect(&first);
         tcp_test_exchange(&plain_addr.to_string(), b"not opted in").await;
         let state = runtime
@@ -1389,10 +1426,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(req.preamble.alpn.as_bytes(), ALPN);
+            assert_eq!(req.preamble.alpn.as_bytes(), Version::V3.alpn());
             let ack = portl_proto::tcp_v1::TcpAck {
                 ok: false,
-                error: None,
+                error: Some("private rejection detail".to_owned()),
             };
             send.write_all(&postcard::to_stdvec(&ack).unwrap())
                 .await
@@ -1401,7 +1438,7 @@ mod tests {
             assert!(connection.accept_bi().await.is_err(), "replayed TCP open");
         })
         .await;
-        second.session.supported_alpns = vec![String::from_utf8_lossy(ALPN).into_owned()];
+        advertise_delta(&mut second, Version::V3);
         runtime.reconnect(&second);
         let mut client = tokio::net::TcpStream::connect(&delta_addr).await.unwrap();
         let mut byte = [0];
@@ -1448,8 +1485,11 @@ mod tests {
     const BANNER: &[u8] = b"\x01ready\0";
     const UPLOAD: &[u8] = b"\x00unframed\xff";
 
-    async fn delta_ack_peer(mode: Option<u8>) -> (ConnectedPeer, tokio::task::JoinHandle<()>) {
-        use tokio::io::AsyncReadExt;
+    async fn delta_ack_peer(
+        version: Version,
+        mode: Option<u8>,
+    ) -> (ConnectedPeer, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut connected, server) =
             connected_test_peer_with_handler(move |connection| async move {
@@ -1460,7 +1500,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(req.preamble.alpn.as_bytes(), portl_core::delta::ALPN);
+                assert_eq!(req.preamble.alpn.as_bytes(), version.alpn());
                 let mut bytes = postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
                     ok: true,
                     error: None,
@@ -1471,33 +1511,140 @@ mod tests {
                     bytes.extend_from_slice(BANNER);
                 }
                 send.write_all(&bytes).await.unwrap();
-                if mode == Some(0) {
-                    bytes.clear();
-                    recv.read_to_end(&mut bytes).await.unwrap();
-                    assert_eq!(bytes, UPLOAD);
-                    send.write_all(&bytes).await.unwrap();
+                if mode == Some(1) {
+                    let (mut destination, tcp) = local_tcp_pair().await;
+                    let echo = async {
+                        destination.write_all(BANNER).await.unwrap();
+                        let mut bytes = Vec::new();
+                        destination.read_to_end(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, UPLOAD);
+                        destination.write_all(&bytes).await.unwrap();
+                        destination.shutdown().await.unwrap();
+                    };
+                    let bridge = delta::agent(
+                        tcp,
+                        send,
+                        recv,
+                        delta::History::default(),
+                        &req.host,
+                        req.port,
+                        version,
+                    );
+                    let (result, ()) = tokio::join!(bridge, echo);
+                    result.unwrap();
+                } else {
+                    if mode == Some(0) {
+                        bytes.clear();
+                        recv.read_to_end(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, UPLOAD);
+                        send.write_all(&bytes).await.unwrap();
+                    }
+                    send.finish().unwrap();
                 }
-                send.finish().unwrap();
                 assert!(connection.accept_bi().await.is_err(), "second TCP open");
             })
             .await;
-        connected.session.supported_alpns =
-            vec![String::from_utf8_lossy(portl_core::delta::ALPN).into_owned()];
+        advertise_delta(&mut connected, version);
         (connected, server)
+    }
+
+    const PRIVATE_HOST: &str = "private.test";
+
+    fn delta_event_fields<'a>(
+        events: &'a [serde_json::Value],
+        name: &str,
+    ) -> &'a serde_json::Value {
+        events
+            .iter()
+            .map(|event| &event["fields"])
+            .find(|fields| fields["event"] == name)
+            .unwrap()
+    }
+
+    fn assert_delta_trace_scrubbed(events: &[serde_json::Value]) {
+        let logs = serde_json::to_string(events).unwrap();
+        for private in [PRIVATE_HOST, "unframed", "ready"] {
+            assert!(!logs.contains(private));
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_v2_and_v3_handshakes_bridge_and_report_versioned_counts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for version in [Version::V2, Version::V3] {
+            let (connected, server) = delta_ack_peer(version, Some(1)).await;
+            let (mut client, local) = local_tcp_pair().await;
+            let forward = async {
+                let peer = super::ForwardPeer::new(&connected, 0, true);
+                let (_tx, rx) = tokio::sync::watch::channel(Some(peer));
+                super::forward_resilient_tcp_client(local, rx, PRIVATE_HOST, 1234, true).await
+            };
+            let exchange = async {
+                let mut banner = [0; BANNER.len()];
+                client.read_exact(&mut banner).await.unwrap();
+                assert_eq!(banner, BANNER);
+                client.write_all(UPLOAD).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, UPLOAD);
+            };
+            let ((result, events), ()) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(trace_forward(forward), exchange)
+                })
+                .await
+                .unwrap();
+            let stats = result.unwrap();
+            assert_eq!(stats.upstream_bytes, UPLOAD.len() as u64);
+            assert_eq!(stats.downstream_bytes, (BANNER.len() + UPLOAD.len()) as u64);
+            for name in [
+                "portl.delta.discovery",
+                "portl.delta.open",
+                "portl.delta.close",
+            ] {
+                let fields = delta_event_fields(&events, name);
+                assert_eq!(fields["mode"], "delta");
+                assert_eq!(fields["version"], version.number());
+            }
+            let fields = delta_event_fields(&events, "portl.delta.close");
+            assert_eq!(fields["upstream_bytes"], stats.upstream_bytes);
+            assert_eq!(fields["downstream_bytes"], stats.downstream_bytes);
+            assert_eq!(fields["raw_bytes"], stats.upstream_bytes);
+            assert!(fields["framed_bytes"].as_u64().unwrap() > stats.upstream_bytes);
+            assert_eq!(fields["download_compressed_bytes"], 0);
+            assert_eq!(fields["masked_seeds"], 0);
+            assert_eq!(fields["masked_reused_bytes"], 0);
+            let records = fields["download_records"].as_u64().unwrap();
+            let framed = fields["download_framed_bytes"].as_u64().unwrap();
+            match version {
+                Version::V2 => {
+                    assert_eq!(records, 0);
+                    assert_eq!(framed, stats.downstream_bytes);
+                }
+                Version::V3 => {
+                    assert!(records >= 2);
+                    assert_eq!(framed, stats.downstream_bytes + 2 * records + 2);
+                }
+            }
+            assert_delta_trace_scrubbed(&events);
+            finish_connected_test_peer(connected, server).await;
+        }
     }
 
     #[tokio::test]
     async fn agent_plain_selection_keeps_banner_and_releases_permit_without_reopening() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (connected, server) = delta_ack_peer(Some(0)).await;
+        let (connected, server) = delta_ack_peer(Version::V3, Some(0)).await;
         let peer = super::ForwardPeer::new(&connected, 0, true);
         let state = peer.delta.clone().unwrap();
         let _pooled = state.streams.try_acquire_many(40).unwrap();
         let available = state.streams.available_permits();
         let (_tx, rx) = tokio::sync::watch::channel(Some(peer));
         let (mut client, local) = local_tcp_pair().await;
-        let forward = super::forward_resilient_tcp_client(local, rx, "private.test", 1234, true);
+        let forward = super::forward_resilient_tcp_client(local, rx, PRIVATE_HOST, 1234, true);
         let exchange = async {
             let mut banner = [0; BANNER.len()];
             client.read_exact(&mut banner).await.unwrap();
@@ -1522,12 +1669,9 @@ mod tests {
             (BANNER.len() + UPLOAD.len()) as u64
         );
         for name in ["portl.delta.open", "portl.delta.close"] {
-            let fields = events
-                .iter()
-                .map(|event| &event["fields"])
-                .find(|fields| fields["event"] == name)
-                .unwrap();
+            let fields = delta_event_fields(&events, name);
             assert_eq!(fields["mode"], "tcp");
+            assert_eq!(fields["version"], Version::V3.number());
             assert_eq!(fields["reason"], "agent_capacity");
             assert!(matches!(
                 fields["path"].as_str(),
@@ -1535,23 +1679,18 @@ mod tests {
             ));
             assert!(fields["duration_ms"].is_number());
         }
-        assert!(
-            !serde_json::to_string(&events)
-                .unwrap()
-                .contains("private.test")
-        );
+        assert_delta_trace_scrubbed(&events);
         finish_connected_test_peer(connected, server).await;
     }
 
     #[tokio::test]
     async fn missing_or_invalid_delta_mode_fails_before_forwarding_without_retry() {
         for mode in [None, Some(2)] {
-            let (connected, server) = delta_ack_peer(mode).await;
+            let (connected, server) = delta_ack_peer(Version::V3, mode).await;
             let peer = super::ForwardPeer::new(&connected, 0, true);
             let (_tx, rx) = tokio::sync::watch::channel(Some(peer));
             let (_client, local) = local_tcp_pair().await;
-            let forward =
-                super::forward_resilient_tcp_client(local, rx, "private.test", 1234, true);
+            let forward = super::forward_resilient_tcp_client(local, rx, PRIVATE_HOST, 1234, true);
             let (result, events) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), trace_forward(forward))
                     .await
@@ -1561,9 +1700,11 @@ mod tests {
             assert_eq!(fields["event"], "portl.delta.failed");
             assert_eq!(fields["phase"], "open");
             assert_eq!(fields["mode"], "delta");
+            assert_eq!(fields["version"], Version::V3.number());
             assert_eq!(fields["reason"], "protocol");
             assert!(fields["path"].is_string());
             assert!(fields["duration_ms"].is_number());
+            assert_delta_trace_scrubbed(&events);
             finish_connected_test_peer(connected, server).await;
         }
     }

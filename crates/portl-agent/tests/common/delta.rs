@@ -3,15 +3,18 @@ use std::io::{ErrorKind, Write as _};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::endpoint::Connection;
-use portl_core::delta::{self, History, Stats};
+use iroh::endpoint::{Connection, ConnectionError};
+use portl_agent::{AgentConfig, AgentMode, DiscoveryConfig, run_task};
+use portl_core::delta::{self, History, Stats, Version};
 use portl_core::endpoint::Endpoint;
 use portl_core::id::Identity;
-use portl_core::net::tcp_client::{DeltaMode, open_delta_tcp};
+use portl_core::net::tcp_client::{DeltaMode, delta_version, open_delta_tcp};
 use portl_core::net::{PeerSession, open_tcp, open_ticket_v1};
 use portl_core::test_util::pair;
-use portl_core::ticket::schema::MetaCaps;
+use portl_core::ticket::master::mint_master;
+use portl_core::ticket::schema::{Capabilities, MetaCaps};
 use portl_proto::meta_v1::{ALPN_META_V1, MetaReq, MetaResp};
+use portl_proto::tcp_v1::TcpReq;
 use portl_proto::wire::StreamPreamble;
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde_json::json;
@@ -21,6 +24,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::{root_ticket, shutdown, start_agent, tcp_caps};
+
+#[path = "delta/stream.rs"]
+mod stream;
 
 const HOST: &str = "127.0.0.1";
 const LIMIT: Duration = Duration::from_secs(15);
@@ -57,36 +63,20 @@ impl Rig {
 
     async fn connect(&self, allow_info: bool) -> Result<Peer> {
         let port = self.destination.local_addr()?.port();
-        let mut caps = tcp_caps(port, port);
-        if allow_info {
-            caps.presence |= 1 << 5;
-            caps.meta = Some(MetaCaps {
-                ping: false,
-                info: true,
-            });
-        }
-        let ticket = root_ticket(&self.operator, self.server.addr(), caps);
+        let ticket = root_ticket(
+            &self.operator,
+            self.server.addr(),
+            forwarding_caps(port, allow_info),
+        );
         let (connection, mut session) =
             open_ticket_v1(&self.client, &ticket, &[], &self.operator).await?;
-        if session.effective_caps.meta.as_ref().is_some_and(|m| m.info) {
-            let preamble = StreamPreamble {
-                peer_token: session.peer_token,
-                alpn: std::str::from_utf8(ALPN_META_V1)?.to_owned(),
-            };
-            let (mut send, mut recv) = connection.open_bi().await?;
-            send.write_all(&postcard::to_stdvec(&(preamble, MetaReq::Info))?)
-                .await?;
-            send.finish()?;
-            let response = recv.read_to_end(64 * 1024).await?;
-            let MetaResp::Info {
-                supported_alpns, ..
-            } = postcard::from_bytes(&response)?
-            else {
-                bail!("expected Meta Info");
-            };
-            session.supported_alpns = supported_alpns;
+        if allow_info {
+            discover(&connection, &mut session).await?;
         }
-        assert_eq!(session.supports_alpn(delta::ALPN), allow_info);
+        for version in [Version::V2, Version::V3] {
+            assert_eq!(session.supports_alpn(version.alpn()), allow_info);
+        }
+        assert_eq!(delta_version(&session), allow_info.then_some(Version::V3));
         Ok(Peer {
             connection,
             session,
@@ -100,9 +90,14 @@ impl Rig {
         let app = TcpStream::connect(listener.local_addr()?).await?;
         let (local, _) = listener.accept().await?;
         let pump = match mode {
-            Mode::Delta => {
+            Mode::V2 | Mode::Delta => {
+                let version = if matches!(mode, Mode::V2) {
+                    Version::V2
+                } else {
+                    Version::V3
+                };
                 let (send, recv, selected) =
-                    open_delta_tcp(&peer.connection, &peer.session, HOST, port).await?;
+                    open_delta_tcp(&peer.connection, &peer.session, HOST, port, version).await?;
                 assert_eq!(selected, DeltaMode::Compressed);
                 tokio::spawn(delta::client(
                     local,
@@ -111,6 +106,7 @@ impl Rig {
                     peer.history.clone(),
                     HOST,
                     port,
+                    version,
                 ))
             }
             Mode::Raw | Mode::Chunk => {
@@ -137,6 +133,7 @@ impl Rig {
                     let (upstream_bytes, downstream_bytes) = tokio::try_join!(upload, download)?;
                     Ok(Stats {
                         upstream_bytes,
+                        download_framed_bytes: downstream_bytes,
                         downstream_bytes,
                         framed_bytes: upstream_bytes,
                         raw_bytes: upstream_bytes,
@@ -157,6 +154,38 @@ impl Rig {
     }
 }
 
+fn forwarding_caps(port: u16, allow_info: bool) -> Capabilities {
+    let mut caps = tcp_caps(port, port);
+    if allow_info {
+        caps.presence |= 1 << 5;
+        caps.meta = Some(MetaCaps {
+            ping: false,
+            info: true,
+        });
+    }
+    caps
+}
+
+async fn discover(connection: &Connection, session: &mut PeerSession) -> Result<()> {
+    let preamble = StreamPreamble {
+        peer_token: session.peer_token,
+        alpn: std::str::from_utf8(ALPN_META_V1)?.to_owned(),
+    };
+    let (mut send, mut recv) = connection.open_bi().await?;
+    send.write_all(&postcard::to_stdvec(&(preamble, MetaReq::Info))?)
+        .await?;
+    send.finish()?;
+    let response = recv.read_to_end(64 * 1024).await?;
+    let MetaResp::Info {
+        supported_alpns, ..
+    } = postcard::from_bytes(&response)?
+    else {
+        bail!("expected Meta Info");
+    };
+    session.supported_alpns = supported_alpns;
+    Ok(())
+}
+
 fn no_pending_dial(listener: TcpListener) -> Result<()> {
     let Err(error) = listener.into_std()?.accept() else {
         bail!("unexpected additional destination dial");
@@ -169,6 +198,7 @@ fn no_pending_dial(listener: TcpListener) -> Result<()> {
 enum Mode {
     Raw,
     Chunk,
+    V2,
     Delta,
 }
 
@@ -284,7 +314,8 @@ async fn http_pool_isolation_and_reconnect() -> Result<()> {
         let prefix = messages(320);
         let first = request(&prefix, 1, CALLER, SESSION);
         let second = request(&prefix, 2, CALLER, SESSION);
-        let mut a = rig.open(&peer, Mode::Delta).await?;
+        // A v2 sender and v3 sibling share the same authenticated reply history.
+        let mut a = rig.open(&peer, Mode::V2).await?;
         let mut b = rig.open(&peer, Mode::Delta).await?;
         a.http(first.as_bytes()).await?;
         b.http(second.as_bytes()).await?;
@@ -296,6 +327,8 @@ async fn http_pool_isolation_and_reconnect() -> Result<()> {
         let third = request(&rewritten, 3, CALLER, SESSION);
         a.http(third.as_bytes()).await?;
         let stats = a.finish().await?;
+        assert_eq!(stats.download_framed_bytes, stats.downstream_bytes);
+        assert_eq!(stats.download_compressed_bytes, 0);
         assert_eq!((stats.independent, stats.deltas), (1, 1));
         assert_eq!(stats.upstream_bytes, (first.len() + third.len()) as u64);
         assert_eq!(
@@ -418,6 +451,175 @@ async fn websocket_mask_control_and_fragmentation() -> Result<()> {
     .await?
 }
 
+const UPGRADE_PMD: &[u8] = b"GET /v1/responses HTTP/1.1\r\nHost: example.invalid\r\n\
+    Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+    Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+const SWITCH_PMD: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+    Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+    Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n\r\n";
+
+fn pmd_stored(text: &[u8]) -> Vec<u8> {
+    // A non-final stored DEFLATE block, then the header of the empty
+    // sync-flush block. PMD strips the last four flush bytes.
+    let len = u16::try_from(text.len()).unwrap();
+    let mut payload = Vec::with_capacity(text.len() + 6);
+    payload.push(0);
+    payload.extend_from_slice(&len.to_le_bytes());
+    payload.extend_from_slice(&(!len).to_le_bytes());
+    payload.extend_from_slice(text);
+    payload.push(0);
+    payload
+}
+
+fn server_pmd(wire: &mut Vec<u8>, text: &[u8]) {
+    let payload = pmd_stored(text);
+    let len = u16::try_from(payload.len()).unwrap();
+    assert!(len >= 126);
+    wire.extend_from_slice(&[0xc1, 126]);
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(&payload);
+}
+
+#[tokio::test]
+async fn negotiated_pmd_reuses_opaque_prefix_across_controls() -> Result<()> {
+    timeout(LIMIT, async {
+        let rig = Rig::start().await?;
+        let peer = rig.connect(true).await?;
+        let mut text =
+            b"synthetic websocket text with a stable prefix and changing suffix.\n".repeat(272);
+        let payload = pmd_stored(&text);
+        let first = masked(0xc1, [1, 3, 5, 7], &payload);
+        *text.last_mut().unwrap() = b'!';
+        let next = masked(0xc1, [2, 4, 6, 8], &pmd_stored(&text));
+        let timed_out = masked(0xc1, [9, 8, 7, 6], &pmd_stored(&vec![b'x'; text.len()]));
+        let ping = masked(0x89, [4, 3, 2, 1], b"?");
+        let pong_frame = b"\x8a\x01?";
+        let mut switched = SWITCH_PMD.to_vec();
+        server_pmd(&mut switched, &text[..1024]);
+        let mut reply = Vec::new();
+        server_pmd(&mut reply, &text);
+
+        for mode in [Mode::V2, Mode::Delta] {
+            let mut ws = rig.open(&peer, mode).await?;
+            ws.app.set_nodelay(true)?;
+            ws.backend.set_nodelay(true)?;
+            // Response bytes immediately following the 101 are part of the
+            // upgraded socket, unlike the handshake itself.
+            ws.exchange(UPGRADE_PMD, &switched, &[]).await?;
+            ws.app.write_all(&first).await?;
+            expect(&mut ws.backend, &first).await?;
+            ws.exchange(&ping, pong_frame, &[]).await?;
+            // Do not supply the rest until the incomplete frame is passed
+            // through. The bounded wait must leave the first M anchor intact.
+            for part in [&timed_out[..32], &timed_out[32..]] {
+                ws.app.write_all(part).await?;
+                expect(&mut ws.backend, part).await?;
+            }
+            ws.exchange(&next, &reply, &[]).await?;
+            let stats = ws.finish().await?;
+            let raw = (UPGRADE_PMD.len() + ping.len() + timed_out.len()) as u64;
+            assert_eq!(
+                stats.upstream_bytes,
+                raw + (first.len() + next.len()) as u64
+            );
+            match mode {
+                Mode::V2 => {
+                    assert_eq!((stats.masked_seeds, stats.masked_reused_bytes), (0, 0));
+                    assert_eq!(stats.raw_bytes, stats.upstream_bytes);
+                    assert_eq!(stats.download_framed_bytes, stats.downstream_bytes);
+                }
+                Mode::Delta => {
+                    assert_eq!(
+                        (stats.masked_seeds, stats.masked_reused_bytes),
+                        (1, (payload.len() - 2) as u64)
+                    );
+                    assert_eq!(stats.raw_bytes, raw);
+                    assert!(stats.download_compressed_bytes > 1024);
+                    assert!(stats.download_framed_bytes < stats.downstream_bytes);
+                }
+                Mode::Raw | Mode::Chunk => unreachable!(),
+            }
+        }
+        rig.stop(peer).await
+    })
+    .await?
+}
+
+fn response_head(content_type: &str, len: usize) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n")
+}
+
+#[tokio::test]
+async fn skipped_post_sse_scope_excludes_following_response() -> Result<()> {
+    timeout(LIMIT, async {
+        let rig = Rig::start().await?;
+        let peer = rig.connect(true).await?;
+        let mut flow = rig.open(&peer, Mode::Delta).await?;
+        let tiny = post(r#"{"input":[]}"#, 2, CALLER, SESSION);
+        let events = b"data: synthetic event with a stable prefix\n\n".repeat(192);
+        let sse = response_head("text/event-stream; charset=utf-8", events.len());
+        flow.exchange(tiny.as_bytes(), sse.as_bytes(), &events)
+            .await?;
+
+        // The same highly compressible bytes must not be compressed in a
+        // different reply type, even on this warm keep-alive socket.
+        let opaque_body = events.repeat(2);
+        let opaque = response_head("application/octet-stream", opaque_body.len());
+        flow.exchange(HEALTH, opaque.as_bytes(), &opaque_body)
+            .await?;
+        let stats = flow.finish().await?;
+        assert_eq!(stats.raw_bytes, (tiny.len() + HEALTH.len()) as u64);
+        assert_eq!(
+            stats.downstream_bytes,
+            (sse.len() + events.len() + opaque.len() + opaque_body.len()) as u64
+        );
+        assert!((1..=events.len() as u64).contains(&stats.download_compressed_bytes));
+        assert!(stats.download_framed_bytes < stats.downstream_bytes);
+        rig.stop(peer).await
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn partial_sse_fin_and_stream_abort_do_not_damage_peer() -> Result<()> {
+    timeout(LIMIT, async {
+        let rig = Rig::start().await?;
+        let peer = rig.connect(true).await?;
+        let tiny = post(r#"{"input":[]}"#, 2, CALLER, SESSION);
+        let partial = b"data: synthetic event\n\n".repeat(192);
+        let head = response_head("text/event-stream", partial.len() + 1);
+
+        let mut truncated = rig.open(&peer, Mode::Delta).await?;
+        truncated
+            .exchange(tiny.as_bytes(), head.as_bytes(), &partial)
+            .await?;
+        truncated.backend.shutdown().await?;
+        assert_eq!(truncated.app.read(&mut [0]).await?, 0);
+        truncated.app.shutdown().await?;
+        assert_eq!(truncated.backend.read(&mut [0]).await?, 0);
+        let stats = truncated.pump.await??;
+        assert_eq!(stats.downstream_bytes, (head.len() + partial.len()) as u64);
+        assert!(stats.download_compressed_bytes > 0);
+
+        let mut aborted = rig.open(&peer, Mode::Delta).await?;
+        aborted
+            .exchange(tiny.as_bytes(), head.as_bytes(), &partial)
+            .await?;
+        aborted.pump.abort();
+        assert!(aborted.pump.await.unwrap_err().is_cancelled());
+        let error = aborted.backend.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+
+        let mut healthy = rig.open(&peer, Mode::Delta).await?;
+        healthy.exchange(HEALTH, OK, &[]).await?;
+        let stats = healthy.finish().await?;
+        assert_eq!(stats.download_compressed_bytes, 0);
+        rig.stop(peer).await
+    })
+    .await?
+}
+
 #[tokio::test]
 async fn requires_advertisement_and_permitted_destination() -> Result<()> {
     timeout(LIMIT, async {
@@ -426,18 +628,18 @@ async fn requires_advertisement_and_permitted_destination() -> Result<()> {
         let legacy = rig.connect(false).await?;
         // The live agent does support delta. A probe instead of a local refusal
         // would succeed here, even though this session could not discover it.
-        assert!(
-            open_delta_tcp(&legacy.connection, &legacy.session, HOST, port)
-                .await
-                .is_err()
-        );
         let mut old = legacy.session.clone();
         old.supported_alpns = vec!["portl/tcp-delta/v1".into()];
-        assert!(
-            open_delta_tcp(&legacy.connection, &old, HOST, port)
-                .await
-                .is_err()
-        );
+        assert_eq!(delta_version(&old), None);
+        for version in [Version::V2, Version::V3] {
+            for session in [&legacy.session, &old] {
+                assert!(
+                    open_delta_tcp(&legacy.connection, session, HOST, port, version)
+                        .await
+                        .is_err()
+                );
+            }
+        }
         let mut raw = rig.open(&legacy, Mode::Raw).await?;
         let upload = request(&messages(4), 1, CALLER, SESSION);
         raw.http(upload.as_bytes()).await?;
@@ -446,24 +648,99 @@ async fn requires_advertisement_and_permitted_destination() -> Result<()> {
 
         let peer = rig.connect(true).await?;
         let denied = TcpListener::bind((HOST, 0)).await?;
-        let result = open_delta_tcp(
-            &peer.connection,
-            &peer.session,
-            HOST,
-            denied.local_addr()?.port(),
-        )
-        .await;
-        let err = result.err().context("unpermitted TCP forward accepted")?;
-        assert!(err.to_string().contains("rejected"));
-        let mut invalid = peer.session.clone();
-        invalid.peer_token[0] ^= 1;
+        let mut v2_only = peer.session.clone();
+        v2_only
+            .supported_alpns
+            .retain(|alpn| alpn.as_bytes() != Version::V3.alpn());
+        assert_eq!(delta_version(&v2_only), Some(Version::V2));
         assert!(
-            open_delta_tcp(&peer.connection, &invalid, HOST, port)
+            open_delta_tcp(&peer.connection, &v2_only, HOST, port, Version::V3)
                 .await
                 .is_err()
         );
+        let mut invalid = peer.session.clone();
+        invalid.peer_token[0] ^= 1;
+        for version in [Version::V2, Version::V3] {
+            let result = open_delta_tcp(
+                &peer.connection,
+                &peer.session,
+                HOST,
+                denied.local_addr()?.port(),
+                version,
+            )
+            .await;
+            let err = result.err().context("unpermitted TCP forward accepted")?;
+            assert!(err.to_string().contains("rejected"));
+            assert!(
+                open_delta_tcp(&peer.connection, &invalid, HOST, port, version)
+                    .await
+                    .is_err()
+            );
+        }
         rig.stop(peer).await?;
         no_pending_dial(denied)
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn gateway_denies_both_delta_preambles_before_dial() -> Result<()> {
+    timeout(LIMIT, async {
+        let (client, server) = pair().await?;
+        let destination = TcpListener::bind((HOST, 0)).await?;
+        let port = destination.local_addr()?.port();
+        let operator = Identity::new();
+        let temp = tempfile::tempdir()?;
+        let agent = run_task(AgentConfig {
+            discovery: DiscoveryConfig::in_process(),
+            trust_roots: vec![operator.verifying_key()],
+            revocations_path: Some(temp.path().join("revocations.json")),
+            endpoint: Some(server.clone()),
+            mode: AgentMode::Gateway {
+                upstream_url: format!("http://{HOST}:{port}"),
+                upstream_host: HOST.to_owned(),
+                upstream_port: port,
+            },
+            ..AgentConfig::default()
+        })
+        .await?;
+        let ticket = mint_master(
+            operator.signing_key(),
+            server.addr(),
+            forwarding_caps(port, true),
+            b"synthetic-gateway-token".to_vec(),
+            300,
+            operator.verifying_key(),
+        )?;
+
+        let reject = async |version: Version| {
+            let (connection, mut session) =
+                open_ticket_v1(&client, &ticket, &[], &operator).await?;
+            discover(&connection, &mut session).await?;
+            assert_eq!(delta_version(&session), None);
+
+            // Bypass only the client's discovery guard: the valid ticket and
+            // upstream destination cannot get past gateway ALPN dispatch.
+            let req = TcpReq {
+                preamble: StreamPreamble {
+                    peer_token: session.peer_token,
+                    alpn: str::from_utf8(version.alpn())?.to_owned(),
+                },
+                host: HOST.to_owned(),
+                port,
+            };
+            let (mut send, _recv) = connection.open_bi().await?;
+            send.write_all(&postcard::to_stdvec(&req)?).await?;
+            let ConnectionError::ApplicationClosed(close) = connection.closed().await else {
+                bail!("expected gateway application close");
+            };
+            assert_eq!(close.error_code.into_inner(), 0x1004);
+            Ok::<_, anyhow::Error>(connection)
+        };
+        reject(Version::V2).await?;
+        let connection = reject(Version::V3).await?;
+        shutdown(connection, client, server, agent).await?;
+        no_pending_dial(destination)
     })
     .await?
 }
@@ -662,7 +939,7 @@ async fn profile_phase(mode: Mode, name: &str, phase: Phase) -> Result<()> {
     if let Some(echo) = sibling {
         echo.finish().await?;
     }
-    if matches!(mode, Mode::Delta) {
+    if matches!(mode, Mode::V2 | Mode::Delta) {
         let cold = match phase {
             Phase::Cold => SAMPLES as u64,
             Phase::Warm | Phase::WarmSibling => 0,
@@ -678,6 +955,9 @@ async fn profile_phase(mode: Mode, name: &str, phase: Phase) -> Result<()> {
         "upload": stats.upstream_bytes, "download": stats.downstream_bytes,
         "framed": stats.framed_bytes, "independent": stats.independent, "deltas": stats.deltas,
         "health_gets": health_gets, "tiny_posts": usize::from(warm),
+        "download_framed": stats.download_framed_bytes,
+        "download_compressed": stats.download_compressed_bytes,
+        "download_records": stats.download_records,
         "prefix_rewrites": usize::from(phase != Phase::Cold),
         "udp_scope": if rtts.is_empty() { "primary_only_connection" } else { "primary_and_sibling_connection" },
         "udp_tx": after.udp_tx.bytes - before.udp_tx.bytes,
@@ -698,16 +978,17 @@ async fn profile(mode: Mode, name: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "loopback profile: set PORTL_DELTA_BENCH=raw|chunk|delta|all"]
+#[ignore = "loopback profile: set PORTL_DELTA_BENCH=raw|chunk|v2|delta|all"]
 async fn loopback_profile() -> Result<()> {
     let selected = std::env::var("PORTL_DELTA_BENCH")?;
     ensure!(matches!(
         selected.as_str(),
-        "raw" | "chunk" | "delta" | "all"
+        "raw" | "chunk" | "v2" | "delta" | "all"
     ));
     for (name, mode) in [
         ("raw", Mode::Raw),
         ("chunk", Mode::Chunk),
+        ("v2", Mode::V2),
         ("delta", Mode::Delta),
     ] {
         if selected == "all" || selected == name {
