@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::Connection;
+use portl_core::delta;
 use portl_core::ticket::hash::client_nonce_log_hash;
 use portl_core::transport_telemetry::{SCHEMA_VERSION, TARGET as TRANSPORT_TARGET};
 use tracing::{instrument, warn};
@@ -175,6 +176,8 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
     };
 
     let udp_context = Arc::new(UdpConnectionContext::new(state.udp_registry.clone()));
+    // Never share anchors across authenticated connections, even on reconnect.
+    let delta_session = Arc::new(tcp_handler::DeltaSession::default());
     let conn_key = state.connections.insert(
         source_id,
         connection.clone(),
@@ -205,6 +208,7 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
         let session = session.clone();
         let state = Arc::clone(&state);
         let udp_context = Arc::clone(&udp_context);
+        let delta_session = Arc::clone(&delta_session);
         tokio::spawn(async move {
             match read_postcard_prefix::<portl_proto::wire::StreamPreamble>(
                 recv,
@@ -257,38 +261,34 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
                             }
                         }
                         value
-                            if value
-                                == String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1) =>
-                        {
-                            state.metrics.tcp_streams_opened.inc();
-                            match &state.mode {
-                                crate::AgentMode::Listener => {
-                                    tcp_handler::serve_stream(
-                                        connection, session, state, send, recv, preamble,
-                                    )
-                                    .await
-                                }
-                                crate::AgentMode::Gateway { .. } => {
-                                    crate::gateway::serve_stream(
-                                        connection, session, state, send, recv, preamble,
-                                    )
-                                    .await
-                                }
-                            }
-                        }
-                        value
-                            if value
-                                == String::from_utf8_lossy(portl_proto::tcp_v2::ALPN_TCP_V2) =>
+                            if value.as_bytes() == portl_proto::tcp_v1::ALPN_TCP_V1
+                                || value.as_bytes() == portl_proto::tcp_v2::ALPN_TCP_V2
+                                || delta::Version::from_alpn(value.as_bytes()).is_some() =>
                         {
                             if let Err(error) = crate::alpn_allowed_in_mode(&state.mode, value) {
                                 connection.close(0x1004u32.into(), error.as_bytes());
                                 Ok(())
                             } else {
                                 state.metrics.tcp_streams_opened.inc();
-                                tcp_handler::serve_stream(
-                                    connection, session, state, send, recv, preamble,
-                                )
-                                .await
+                                match &state.mode {
+                                    crate::AgentMode::Listener => {
+                                        tcp_handler::serve_stream(
+                                            connection,
+                                            session,
+                                            send,
+                                            recv,
+                                            preamble,
+                                            &delta_session,
+                                        )
+                                        .await
+                                    }
+                                    crate::AgentMode::Gateway { .. } => {
+                                        crate::gateway::serve_stream(
+                                            connection, session, state, send, recv, preamble,
+                                        )
+                                        .await
+                                    }
+                                }
                             }
                         }
                         value

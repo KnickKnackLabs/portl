@@ -296,9 +296,21 @@ async fn connect_peer_with_endpoint_inner(
         .as_ref()
         .is_some_and(|meta| meta.info)
     {
-        match supported_alpns(&connected.connection, &connected.session).await {
+        match network_lifecycle::stream_setup(
+            "peer protocol discovery",
+            supported_alpns(&connected.connection, &connected.session),
+        )
+        .await
+        {
             Ok(supported_alpns) => connected.session.supported_alpns = supported_alpns,
-            Err(err) => debug!(%err, "failed to query peer supported ALPNs"),
+            Err(error) => {
+                let reason = if error.is::<tokio::time::error::Elapsed>() {
+                    "setup_timeout"
+                } else {
+                    "discovery_failed"
+                };
+                debug!(event = "cli.peer.discovery.failed", reason);
+            }
         }
     }
     connected.transport_observer =
@@ -341,8 +353,8 @@ async fn supported_alpns(connection: &Connection, session: &PeerSession) -> Resu
         MetaResp::Info {
             supported_alpns, ..
         } => Ok(supported_alpns),
-        MetaResp::Error(error) => bail!("meta info failed: {} ({:?})", error.message, error.kind),
-        other => bail!("unexpected meta info response: {other:?}"),
+        MetaResp::Error(_) => bail!("peer rejected meta info"),
+        _ => bail!("unexpected meta info response"),
     }
 }
 

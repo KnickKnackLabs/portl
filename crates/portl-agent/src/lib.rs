@@ -236,8 +236,8 @@ pub use revocations::{RevocationRecord, RevocationSet};
 /// Listener mode serves every wire-level ALPN. Gateway mode is
 /// strictly a master-ticket-backed HTTP forwarder (see
 /// `src/gateway.rs`), so only `meta/v1` and `tcp/v1` streams are
-/// dispatched; `shell/v1`, `session/v1`, `tcp/v2`, `udp/v1`, and
-/// `unix/v1` are closed at dispatch time.
+/// dispatched; `shell/v1`, `session/v1`, `tcp/v2`, `tcp-delta/v2`, `tcp-delta/v3`,
+/// `udp/v1`, and `unix/v1` are closed at dispatch time.
 pub(crate) fn alpn_allowed_in_mode(mode: &AgentMode, alpn: &str) -> Result<(), &'static str> {
     match mode {
         AgentMode::Listener => Ok(()),
@@ -273,6 +273,8 @@ mod mode_dispatch_tests {
             String::from_utf8_lossy(portl_proto::session_v1::ALPN_SESSION_V1),
             String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1),
             String::from_utf8_lossy(portl_proto::tcp_v2::ALPN_TCP_V2),
+            String::from_utf8_lossy(portl_core::delta::ALPN_V2),
+            String::from_utf8_lossy(portl_core::delta::ALPN_V3),
             String::from_utf8_lossy(portl_proto::udp_v1::ALPN_UDP_V1),
             String::from_utf8_lossy(portl_proto::unix_v1::ALPN_UNIX_V1),
         ] {
@@ -293,6 +295,14 @@ mod mode_dispatch_tests {
             String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1).as_ref(),
         )
         .expect("tcp/v1 allowed in gateway mode");
+    }
+
+    #[test]
+    fn gateway_rejects_tcp_delta() {
+        for alpn in [portl_core::delta::ALPN_V2, portl_core::delta::ALPN_V3] {
+            let delta = String::from_utf8_lossy(alpn);
+            assert!(alpn_allowed_in_mode(&gateway(), &delta).is_err());
+        }
     }
 
     #[test]

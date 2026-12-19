@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use portl_core::ticket::schema::{Capabilities, PortRule};
+use portl_core::ticket::schema::{Capabilities, MetaCaps, PortRule};
 
 use crate::commands::forwarding::ForwardPlan;
 use crate::commands::persistent_forward;
@@ -23,6 +23,7 @@ pub fn run(peer: &str, specs: &[String], dynamic_specs: &[String]) -> Result<Exi
         "{}",
         render_startup_summary(peer, &parsed_specs, &parsed_dynamic)
     );
+    let caps = tcp_caps(&parsed_specs);
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(persistent_forward::run(
         peer,
@@ -31,7 +32,7 @@ pub fn run(peer: &str, specs: &[String], dynamic_specs: &[String]) -> Result<Exi
             dynamic: parsed_dynamic,
             ..ForwardPlan::default()
         },
-        tcp_caps(),
+        caps,
     ));
     runtime.shutdown_background();
     result
@@ -43,15 +44,12 @@ pub(crate) struct LocalForwardSpec {
     pub local_port: u16,
     pub remote_host: String,
     pub remote_port: u16,
+    pub delta: bool,
 }
 
 impl LocalForwardSpec {
     pub(crate) fn local_addr(&self) -> String {
         format!("{}:{}", self.bind, self.local_port)
-    }
-
-    fn remote_addr(&self) -> String {
-        format!("{}:{}", self.remote_host, self.remote_port)
     }
 }
 
@@ -61,19 +59,30 @@ fn render_startup_summary(
     specs: &[LocalForwardSpec],
     dynamic_specs: &[DynamicForwardSpec],
 ) -> String {
+    let peer = portl_core::diagnostics::redact_arg(peer);
     let local_width = specs
         .iter()
+        .filter(|spec| !spec.delta)
         .map(|spec| spec.local_addr().len())
         .max()
         .unwrap_or(0);
-    let mut summary = format!("Forwarding through {peer}\n");
+    let mut summary = if local_width == 0 && dynamic_specs.is_empty() {
+        "TCP forwarding\n".to_owned()
+    } else {
+        format!("Forwarding through {peer}\n")
+    };
     if !specs.is_empty() {
         summary.push_str("\nTCP ports:\n");
     }
     for spec in specs {
+        if spec.delta {
+            summary.push_str("  -L  /delta (loopback, ordinary TCP if unavailable)\n");
+            continue;
+        }
         summary.push_str(&format!(
-            "  -L  {local:<local_width$} -> {peer}:{}\n",
-            spec.remote_addr(),
+            "  -L  {local:<local_width$} -> {peer}:{}:{}\n",
+            spec.remote_host,
+            spec.remote_port,
             local = spec.local_addr(),
         ));
     }
@@ -91,54 +100,50 @@ fn render_startup_summary(
 }
 
 pub(crate) fn parse_local_spec(spec: &str) -> Result<LocalForwardSpec> {
-    let spec = strip_protocol_suffix(spec)?;
-    let parts = spec.split(':').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [local_port] => {
-            let local_port = local_port.parse().context("parse local port")?;
-            Ok(LocalForwardSpec {
-                bind: "127.0.0.1".to_owned(),
-                local_port,
-                remote_host: "localhost".to_owned(),
-                remote_port: local_port,
-            })
-        }
-        [local_port, remote_port] => Ok(LocalForwardSpec {
-            bind: "127.0.0.1".to_owned(),
-            local_port: local_port.parse().context("parse local port")?,
-            remote_host: "localhost".to_owned(),
-            remote_port: remote_port.parse().context("parse remote port")?,
-        }),
-        [local_port, remote_host, remote_port] => Ok(LocalForwardSpec {
-            bind: "127.0.0.1".to_owned(),
-            local_port: local_port.parse().context("parse local port")?,
-            remote_host: (*remote_host).to_owned(),
-            remote_port: remote_port.parse().context("parse remote port")?,
-        }),
-        [bind, local_port, remote_host, remote_port] => Ok(LocalForwardSpec {
-            bind: (*bind).to_owned(),
-            local_port: local_port.parse().context("parse local port")?,
-            remote_host: (*remote_host).to_owned(),
-            remote_port: remote_port.parse().context("parse remote port")?,
-        }),
-        _ => bail!("invalid -L spec: {spec}"),
-    }
-}
-
-fn strip_protocol_suffix(spec: &str) -> Result<&str> {
-    let Some((base, proto)) = spec.rsplit_once('/') else {
-        return Ok(spec);
+    let (spec, delta) = match spec.split_once('/') {
+        None => (spec, false),
+        Some((base, "tcp")) => (base, false),
+        Some((base, "delta")) => (base, true),
+        Some(_) => bail!("unsupported protocol for portl tcp -L; use /tcp or /delta"),
     };
-    match proto {
-        "tcp" => Ok(base),
-        "udp" | "both" => bail!("protocol /{proto} is not supported by portl tcp"),
-        _ => Ok(spec),
+    // Split from the port end to keep a bracketed IPv6 loopback bind intact.
+    let mut parts = spec.rsplitn(4, ':');
+    let remote_port = parts.next().unwrap_or_default();
+    let (bind, local_port, remote_host) = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => ("127.0.0.1", remote_port, "localhost"),
+        (Some(local), None, None) => ("127.0.0.1", local, "localhost"),
+        (Some(host), Some(local), None) => ("127.0.0.1", local, host),
+        (Some(host), Some(local), Some(bind)) if !bind.contains(':') || bind == "[::1]" => {
+            (bind, local, host)
+        }
+        _ => bail!("invalid -L spec"),
+    };
+    if delta {
+        if bind != "[::1]"
+            && !bind
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            bail!("/delta requires a loopback IP bind address (127.0.0.1 or [::1])");
+        }
+        if remote_host.is_empty() {
+            bail!("/delta requires a remote host");
+        }
     }
+    Ok(LocalForwardSpec {
+        bind: bind.to_owned(),
+        local_port: local_port.parse().context("parse local port")?,
+        remote_host: remote_host.to_owned(),
+        remote_port: remote_port.parse().context("parse remote port")?,
+        delta,
+    })
 }
 
-fn tcp_caps() -> Capabilities {
+fn tcp_caps(specs: &[LocalForwardSpec]) -> Capabilities {
+    // Only used to mint fresh tickets. Existing tickets keep their signed caps.
+    let delta = specs.iter().any(|spec| spec.delta);
     Capabilities {
-        presence: 0b0000_0010,
+        presence: if delta { 0b0010_0010 } else { 0b0000_0010 },
         shell: None,
         tcp: Some(vec![PortRule {
             host_glob: "*".to_owned(),
@@ -148,14 +153,62 @@ fn tcp_caps() -> Capabilities {
         udp: None,
         fs: None,
         vpn: None,
-        meta: None,
+        meta: delta.then_some(MetaCaps {
+            ping: false,
+            info: true,
+        }),
         unix: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalForwardSpec, parse_local_spec, render_startup_summary};
+    use super::{LocalForwardSpec, parse_local_spec, render_startup_summary, tcp_caps};
+
+    #[test]
+    fn delta_is_scoped_to_one_forward_and_requests_only_info_for_discovery() {
+        let specs = [
+            parse_local_spec("0.0.0.0:9000:db.internal:5432/tcp").unwrap(),
+            parse_local_spec("127.0.0.1:18080:private.test:8080/delta").unwrap(),
+            parse_local_spec("8080").unwrap(),
+        ];
+        let summary = render_startup_summary("app-peer", &specs, &[]);
+        assert!(summary.contains("  -L  /delta"));
+        assert!(!summary.contains("private.test"));
+        assert!(!summary.contains("18080"));
+        assert!(summary.contains("-> app-peer:db.internal:5432\n"));
+        assert!(summary.contains("-> app-peer:localhost:8080\n"));
+        let plain = tcp_caps(&specs[..1]);
+        assert!(plain.meta.is_none());
+        assert_eq!(plain, tcp_caps(&[]));
+        let mixed = tcp_caps(&specs);
+        assert_eq!(mixed.tcp, plain.tcp);
+        assert_eq!(mixed.presence, plain.presence | (1 << 5));
+        assert!(mixed.meta.is_some_and(|meta| meta.info && !meta.ping));
+    }
+
+    #[test]
+    fn delta_rejects_non_loopback_binds_and_ambiguous_suffixes() {
+        for spec in [
+            "0.0.0.0:8080:host:80/delta",
+            "192.0.2.1:8080:host:80/delta",
+            "hostname:8080:host:80/delta",
+            "[::]:8080:host:80/delta",
+            "8080/tcp/delta",
+            "8080/delta/tcp",
+            "8080/delta/udp",
+            "8080::80/delta",
+        ] {
+            assert!(parse_local_spec(spec).is_err(), "{spec}");
+        }
+        for spec in [
+            "8080/delta",
+            "127.0.0.2:8080:host:80/delta",
+            "[::1]:8080:host:80/delta",
+        ] {
+            assert!(parse_local_spec(spec).unwrap().delta);
+        }
+    }
 
     #[test]
     fn renders_grouped_tcp_startup_summary() {
@@ -191,6 +244,7 @@ mod tests {
                 bind: "127.0.0.1".to_owned(),
                 local_port: 8080,
                 remote_host: "localhost".to_owned(),
+                delta: false,
                 remote_port: 8080,
             }
         );
@@ -204,6 +258,7 @@ mod tests {
                 bind: "127.0.0.1".to_owned(),
                 local_port: 8080,
                 remote_host: "db.internal".to_owned(),
+                delta: false,
                 remote_port: 5432,
             }
         );
@@ -217,6 +272,7 @@ mod tests {
                 bind: "127.0.0.1".to_owned(),
                 local_port: 8080,
                 remote_host: "localhost".to_owned(),
+                delta: false,
                 remote_port: 8888,
             }
         );
@@ -236,6 +292,7 @@ mod tests {
                 bind: "127.0.0.1".to_owned(),
                 local_port: 3000,
                 remote_host: "host".to_owned(),
+                delta: false,
                 remote_port: 22,
             }
         );
@@ -249,6 +306,7 @@ mod tests {
                 bind: "127.0.0.1".to_owned(),
                 local_port: 3000,
                 remote_host: "host".to_owned(),
+                delta: false,
                 remote_port: 22,
             }
         );

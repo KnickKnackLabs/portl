@@ -12,7 +12,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version      = "0.16.1"
+version      = "0.17.0"
 edition      = "2024"
 license      = "MIT"
 repository   = "https://github.com/KnickKnackLabs/portl"
@@ -21,13 +21,13 @@ rust-version = "1.93"
 
 [workspace.dependencies]
 # transport
-iroh         = "1.4.1"
-iroh-base    = "1.4.1"
-iroh-relay   = { version = "1.4.1", default-features = false, features = ["server"] }
+iroh         = "1.7.0"
+iroh-base    = "1.7.0"
+iroh-relay   = { version = "1.7.0", default-features = false, features = ["server"] }
 iroh-tickets = "1.0.0"
 iroh-mdns-address-lookup = "0.6.1"
 # Same version iroh uses; portl reads its interface monitor directly.
-netwatch     = "0.19.3"
+netwatch     = "0.20.3"
 # Keep russh default-features off: upstream defaults enable aws-lc-rs;
 # Portl standardises on rustls/ring to avoid mixed-provider link/runtime
 # surprises on macOS and static Linux builds.
@@ -44,6 +44,7 @@ bytes        = "1"
 socket2      = "0.6"
 futures-util = "0.3"
 http         = "1"
+httparse     = "1"
 dashmap      = "6"
 # NO_PROXY matching: reuse the exact matcher reqwest applies to iroh's
 # internal HTTP clients so portl's relay proxy choice agrees with them.
@@ -51,12 +52,13 @@ hyper-util   = { version = "0.1.20", default-features = false, features = ["clie
 percent-encoding = "2"
 
 # crypto
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+sha1          = "0.11"
 sha2          = "0.10"
 
 # wormhole-compatible shortcode rendezvous
 tokio-websockets = { version = "0.13.2", features = ["client", "getrandom", "ring", "rustls-webpki-roots"] }
-spake2           = "0.4"
+spake2           = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 crypto_secretbox = "0.1.1"
 hkdf             = "0.12"
 
@@ -67,7 +69,7 @@ postcard         = { version = "1", features = ["use-std"] }
 bincode          = { version = "2", features = ["serde"] }
 base32           = "0.5"
 base64           = "0.22"
-serde_json       = "1"
+serde_json       = "1.0.157"
 toml             = "0.8"
 
 # CLI
@@ -97,21 +99,20 @@ zip               = { version = "9", default-features = false, features = ["defl
 prometheus-client = "0.23"
 proptest   = "1.5"
 criterion  = { version = "0.5", features = ["html_reports"] }
+flate2     = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 assert_cmd = "2"
 tempfile   = "3"
 n0-future  = "0.3"
 
 # identity + age
-age         = { version = "0.11", default-features = false, features = ["armor"] }
+age         = { version = "0.13", default-features = false, features = ["armor"] }
 directories = "5"
 fd-lock     = "4"
 hex         = "0.4"
 qrcode      = "0.14"
 zeroize     = { version = "1", features = ["derive"] }
 rand        = "0.8"
-rand_core   = "0.6"
-rand_core_010 = { package = "rand_core", version = "0.10" }
-getrandom_03 = { package = "getrandom", version = "0.3" }
+getrandom   = { version = "0.4", features = ["sys_rng"] }
 uuid        = { version = "1", features = ["v4"] }
 humantime   = "2"
 nix         = { version = "0.30", features = ["fs", "poll", "process", "resource", "signal", "term", "user"] }
@@ -130,6 +131,7 @@ bollard     = "0.17"
 reqwest     = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "blocking"] }
 tar         = "0.4"
 zstd        = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 url         = "2"
 wiremock    = "0.6"
 

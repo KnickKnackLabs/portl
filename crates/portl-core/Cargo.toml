@@ -38,6 +38,7 @@ rustls        = { version = "0.23", default-features = false, features = ["ring"
 thiserror     = { workspace = true }
 tracing       = { workspace = true }
 ed25519-dalek = { workspace = true }
+sha1          = { workspace = true }
 sha2          = { workspace = true }
 serde           = { workspace = true }
 serde-big-array = { workspace = true }
@@ -47,7 +48,7 @@ bincode         = { workspace = true }
 base32          = { workspace = true }
 zeroize       = { workspace = true }
 rand          = { workspace = true }
-rand_core     = { workspace = true }
+getrandom     = { workspace = true }
 hex           = { workspace = true }
 directories   = { workspace = true }
 age           = { workspace = true }
@@ -63,17 +64,20 @@ hkdf             = { workspace = true }
 url              = { workspace = true }
 futures-util     = { workspace = true }
 http             = { workspace = true }
+httparse         = { workspace = true }
 hyper-util       = { workspace = true }
 percent-encoding = { workspace = true }
 base64           = { workspace = true }
 zstd             = { workspace = true }
+xxhash-rust      = { workspace = true }
 
 [dev-dependencies]
-portl-core = { version = "0.16.1", path = ".", features = ["test-util"] }
+portl-core = { version = "0.17.0", path = ".", features = ["test-util"] }
 tokio      = { workspace = true }
 tokio-websockets = { workspace = true, features = ["server"] }
 proptest   = { workspace = true }
 criterion  = { workspace = true }
+flate2     = { workspace = true }
 tempfile           = { workspace = true }
 tracing-subscriber = { workspace = true }
 

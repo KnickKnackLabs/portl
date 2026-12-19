@@ -1,8 +1,8 @@
 //! Ed25519 operator identity wrapper.
 
 use ed25519_dalek::SigningKey;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use iroh_base::EndpointId;
-use rand_core::OsRng;
 use zeroize::ZeroizeOnDrop;
 
 /// Operator identity.
@@ -22,7 +22,7 @@ impl Identity {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            sk: SigningKey::generate(&mut OsRng),
+            sk: SigningKey::generate(&mut UnwrapErr(SysRng)),
         }
     }
 

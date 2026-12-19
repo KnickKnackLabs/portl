@@ -26,6 +26,11 @@ impl BufferedRecv {
         &self.prefix
     }
 
+    /// For native chunk reads, drain the prefetched bytes before reading the stream.
+    pub(crate) fn into_parts(self) -> (RecvStream, Vec<u8>) {
+        (self.recv, self.prefix)
+    }
+
     pub fn push_front(&mut self, bytes: &[u8]) {
         let mut prefix = bytes.to_vec();
         prefix.extend_from_slice(&self.prefix);

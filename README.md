@@ -15,12 +15,12 @@ used for NAT traversal when direct paths are unavailable.
 
 ## Status
 
-**v0.16.1** — Idle CPU on macOS drops by roughly 70–90% for agents and
-long-running clients: interface enumeration and route monitoring no longer
-rescan on every address or on other processes' route lookups, and mDNS SSID
-checks run only on Wi-Fi adapters. v0.16.0 added multiple pkarr/DNS discovery
-endpoints and SSID/interface/subnet-scoped mDNS; see
-[discovery configuration](docs/DISCOVERY.md) and the [release notes](CHANGELOG.md).
+**v0.17.0** — Add `/delta` to a loopback TCP forward to compress eligible
+JSON uploads, server-sent events, and WebSocket traffic. Portl delivers
+the original bytes without waiting for the next event. Older peers can
+still use upload-only compression or ordinary TCP. See the
+[forwarding guide](docs/specs/080-cli.md#opt-in-streaming-compression-for-local-forwards)
+and [release notes](CHANGELOG.md).
 
 Tagged releases include a
 `PortlFFI-<tag>-apple.xcframework.zip` asset for iOS device, iOS Simulator,
@@ -77,7 +77,7 @@ curl -fsSL \
 
 The installer is idempotent. Re-run it to upgrade; by default it preserves
 whether this machine was already configured as a client or agent. Set
-`PORTL_VERSION=0.16.1` to pin a release. Use `--agent=off` to disable the
+`PORTL_VERSION=0.17.0` to pin a release. Use `--agent=off` to disable the
 service, or `--uninstall` to remove binaries and service while keeping
 `$PORTL_HOME`. By default, Portl stores local state under `~/.portl` on
 all operating systems (`config/`, `data/`, `state/`, and `run/` subdirs).
@@ -100,7 +100,7 @@ portl-agent down            # stop/disable service, keeping state
 
 ```bash
 # mise
-mise use -g github:KnickKnackLabs/portl@0.16.1
+mise use -g github:KnickKnackLabs/portl@0.17.0
 # mise only shims `portl`; run install.sh with PORTL_AGENT=1 if this machine should be shared.
 
 # cargo
@@ -312,6 +312,8 @@ peer store specifically.
 - `portl/shell/v1` — one-shot PTY shell and exact-argv exec.
 - `portl/session/v1` — persistent terminal sessions via providers.
 - `portl/tcp/v1` — one stream per forwarded TCP connection.
+- `portl/tcp-delta/v2` and `portl/tcp-delta/v3` — opt-in compression for
+  local TCP forwards. V2 compresses uploads only; v3 adds streaming replies.
 - `portl/udp/v1` — QUIC-datagram UDP with session linger for roaming
   clients such as mosh.
 

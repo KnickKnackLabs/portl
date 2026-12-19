@@ -1,7 +1,29 @@
 //! Byte streams do not support transparent reconnection or successful truncation.
 
+use std::io;
+
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
+use tokio::net::{TcpStream, UnixStream};
+
+pub(crate) trait LocalSocket: AsyncRead + AsyncWrite + Unpin {
+    fn finish_after_eof(result: io::Result<()>) -> io::Result<()> {
+        result
+    }
+}
+
+impl LocalSocket for UnixStream {}
+
+impl LocalSocket for TcpStream {
+    fn finish_after_eof(result: io::Result<()>) -> io::Result<()> {
+        // macOS can report ENOTCONN if the local client already closed after
+        // consuming the reply. Only the final TCP half-close is redundant.
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+            other => other,
+        }
+    }
+}
 
 /// Finish each write half on EOF, but keep reading the other direction.
 /// An error ends this bridge; callers must not reuse the local stream with a
@@ -12,7 +34,7 @@ pub(crate) async fn forward_stream<L, R, W>(
     mut remote_write: W,
 ) -> Result<(u64, u64)>
 where
-    L: AsyncRead + AsyncWrite + Unpin,
+    L: LocalSocket,
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -31,7 +53,7 @@ where
         let bytes = copy(&mut remote_read, &mut local_write)
             .await
             .context("copy remote to local")?;
-        local_write.shutdown().await.context("finish local write")?;
+        L::finish_after_eof(local_write.shutdown().await).context("finish local write")?;
         Ok::<_, anyhow::Error>(bytes)
     };
     tokio::try_join!(upstream, downstream)
@@ -53,6 +75,25 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    impl LocalSocket for tokio::io::DuplexStream {}
+
+    #[test]
+    fn only_tcp_half_close_accepts_not_connected() {
+        let disconnected = || Err(io::Error::from(io::ErrorKind::NotConnected));
+        TcpStream::finish_after_eof(disconnected()).unwrap();
+        assert_eq!(
+            UnixStream::finish_after_eof(disconnected())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        let reset = Err(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            TcpStream::finish_after_eof(reset).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
 
     #[tokio::test]
     async fn local_test_pair_connects_without_external_interfaces() {

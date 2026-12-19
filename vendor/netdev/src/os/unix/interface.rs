@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::raw::c_char;
 
-use super::sockaddr::{SockaddrRef, compute_sockaddr_len, netmask_ip_autolen, try_mac_from_raw};
+use super::sockaddr::{SockaddrRef, netmask_ip_autolen, sockaddr_len, try_mac_from_raw};
 use crate::interface::interface::Interface;
 use crate::interface::ipv6_addr_flags::get_ipv6_addr_flags;
 use crate::interface::mtu::get_mtu;
@@ -11,6 +11,26 @@ use crate::interface::state::OperState;
 use crate::ipnet::{Ipv4Net, Ipv6Net};
 use crate::os::unix::types::{get_interface_type, interface_name_from_ptr};
 use crate::stats::counters::{InterfaceStats, get_stats};
+
+// `libc::ifaddrs::ifa_flags` is `u64` on illumos but `u32` on every other unix target this
+// crate supports (Linux, Android, Apple, the BSDs). `Interface::flags` and
+// `OperState::from_if_flags` are both `u32`, so this normalizes at the one call site below
+// rather than widening those public types for one platform. Truncation only drops
+// illumos's extended (>31-bit) flag bits (e.g. `IFF_TEMPORARY`, `IFF_DUPLICATE`), which
+// `Interface::flags` was never able to represent on any platform anyway; illumos code that
+// needs those reads full 64-bit flags directly via `SIOCGLIFFLAGS` instead (see
+// `crate::os::illumos::ipv6_addr_flags` and `crate::os::illumos::state`).
+#[cfg(target_os = "illumos")]
+#[inline]
+fn ifa_flags_u32(f: u64) -> u32 {
+    f as u32
+}
+
+#[cfg(not(target_os = "illumos"))]
+#[inline]
+fn ifa_flags_u32(f: u32) -> u32 {
+    f
+}
 
 #[cfg(target_os = "android")]
 pub fn unix_interfaces() -> Vec<Interface> {
@@ -40,17 +60,18 @@ fn unix_interfaces_inner(
     let mut addr = addrs;
     while !addr.is_null() {
         let addr_ref: &libc::ifaddrs = unsafe { &*addr };
+        if addr_ref.ifa_name.is_null() {
+            addr = addr_ref.ifa_next;
+            continue;
+        }
         let if_type = get_interface_type(addr_ref);
         let c_str = addr_ref.ifa_name as *const c_char;
         let name = interface_name_from_ptr(c_str);
-        // Reuse the index for each address belonging to the same interface.
-        let iface_position = ifaces.iter().position(|iface| iface.name == name);
-        let if_index = iface_position
-            .map(|position| ifaces[position].index)
-            .filter(|&index| index != 0)
-            .unwrap_or_else(|| interface_index(addr_ref, &name));
-        let cap: libc::socklen_t = super::sockaddr::sockaddr_storage_cap();
-        let addr_len_opt = unsafe { compute_sockaddr_len(addr_ref.ifa_addr, None, Some(cap)) };
+        #[cfg(target_vendor = "apple")]
+        let if_index = darwin_link_index(addr_ref);
+        #[cfg(not(target_vendor = "apple"))]
+        let if_index = if_nametoindex_or_zero(&name);
+        let addr_len_opt = unsafe { sockaddr_len(addr_ref.ifa_addr) };
         let (mac, ip, mut ipv6_scope_id) = match addr_len_opt {
             Some(addr_len) => {
                 let mac = unsafe {
@@ -75,7 +96,7 @@ fn unix_interfaces_inner(
             None => (None, None, None),
         };
         let netmask: Option<IpAddr> =
-            unsafe { netmask_ip_autolen(addr_ref.ifa_netmask as *const libc::sockaddr) };
+            unsafe { netmask_ip_autolen(addr_ref.ifa_netmask as *const libc::sockaddr, ip) };
         let stats: Option<InterfaceStats> = get_stats(Some(addr_ref), &name);
         let mut ini_ipv4: Option<Ipv4Net> = None;
         let mut ini_ipv6: Option<Ipv6Net> = None;
@@ -104,6 +125,9 @@ fn unix_interfaces_inner(
                     };
                     match Ipv6Net::with_netmask(ipv6, netmask) {
                         Ok(ipv6_net) => {
+                            #[cfg(target_vendor = "apple")]
+                            let scope_id = ipv6_scope_id.unwrap_or(0);
+                            #[cfg(not(target_vendor = "apple"))]
                             let scope_id = resolve_ipv6_scope_id(&ipv6, ipv6_scope_id, if_index);
                             ini_ipv6 = Some(ipv6_net);
                             ipv6_scope_id = Some(scope_id);
@@ -117,11 +141,19 @@ fn unix_interfaces_inner(
         // Check if there is already an interface with this name (since getifaddrs returns one
         // entry per address, so if the interface has multiple addresses, it returns multiple entries).
         // If so, add the IP addresses from the current entry into the existing interface. Otherwise, add a new interface.
-        if let Some(position) = iface_position {
-            let iface = &mut ifaces[position];
-            iface.index = if_index;
+        if let Some(iface) = ifaces.iter_mut().find(|iface| iface.name == name) {
+            #[cfg(target_vendor = "apple")]
+            if if_index != 0 {
+                iface.index = if_index;
+            }
             if let Some(mac) = mac {
                 iface.mac_addr = Some(mac);
+            }
+            if iface.if_type == crate::prelude::InterfaceType::Unknown {
+                iface.if_type = if_type;
+            }
+            if iface.mtu.is_none() {
+                iface.mtu = get_mtu(addr_ref, &name);
             }
             if iface.stats.is_none() {
                 iface.stats = stats;
@@ -152,7 +184,7 @@ fn unix_interfaces_inner(
                 name,
                 friendly_name: None,
                 description: None,
-                if_type: if_type,
+                if_type,
                 mac_addr: mac,
                 ipv4: match ini_ipv4 {
                     Some(ipv4_addr) => vec![ipv4_addr],
@@ -162,13 +194,13 @@ fn unix_interfaces_inner(
                     Some(ipv6_addr) => vec![ipv6_addr],
                     None => Vec::new(),
                 },
-                ipv6_scope_ids: match ipv6_scope_id {
+                ipv6_scope_ids: match ini_ipv6.and(ipv6_scope_id) {
                     Some(scope_id) => vec![scope_id],
                     None => Vec::new(),
                 },
                 ipv6_addr_flags: ini_ipv6_flags,
-                flags: addr_ref.ifa_flags,
-                oper_state: OperState::from_if_flags(addr_ref.ifa_flags),
+                flags: ifa_flags_u32(addr_ref.ifa_flags),
+                oper_state: OperState::from_if_flags(ifa_flags_u32(addr_ref.ifa_flags)),
                 transmit_speed: None,
                 receive_speed: None,
                 auto_negotiate: None,
@@ -194,10 +226,17 @@ fn unix_interfaces_inner(
         if iface.index == 0 {
             iface.index = if_nametoindex_or_zero(&iface.name);
         }
+        // Darwin can report IPs before AF_LINK. Resolve scopes only after the
+        // snapshot index or the single per-interface fallback is available.
+        #[cfg(target_vendor = "apple")]
+        for (net, scope) in iface.ipv6.iter().zip(&mut iface.ipv6_scope_ids) {
+            *scope = resolve_ipv6_scope_id(&net.addr(), Some(*scope), iface.index);
+        }
 
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
+            target_os = "tvos",
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "netbsd"
@@ -242,27 +281,20 @@ fn push_ipv6(
     true
 }
 
-fn interface_index(_addr: &libc::ifaddrs, name: &str) -> u32 {
-    #[cfg(target_vendor = "apple")]
+#[cfg(target_vendor = "apple")]
+fn darwin_link_index(addr: &libc::ifaddrs) -> u32 {
+    let sa = addr.ifa_addr;
+    // Darwin's AF_LINK record already carries the index. Read just that field:
+    // sockaddr_dl is variable-sized and need not be aligned.
+    if !sa.is_null()
+        && unsafe { (*sa).sa_family as libc::c_int } == libc::AF_LINK
+        && unsafe { (*sa).sa_len as usize }
+            >= std::mem::offset_of!(libc::sockaddr_dl, sdl_index) + size_of::<u16>()
     {
-        let sa = _addr.ifa_addr;
-        // Darwin's AF_LINK entry already contains the index in this snapshot.
-        // Read only the index field; sockaddr_dl records may be variable-sized.
-        if !sa.is_null()
-            && unsafe { (*sa).sa_family as libc::c_int } == libc::AF_LINK
-            && unsafe { (*sa).sa_len as usize }
-                >= std::mem::offset_of!(libc::sockaddr_dl, sdl_index)
-                    + std::mem::size_of::<u16>()
-        {
-            let sdl = sa.cast::<libc::sockaddr_dl>();
-            let index = unsafe { std::ptr::addr_of!((*sdl).sdl_index).read_unaligned() };
-            if index != 0 {
-                return u32::from(index);
-            }
-        }
+        let sdl = sa.cast::<libc::sockaddr_dl>();
+        return u32::from(unsafe { std::ptr::addr_of!((*sdl).sdl_index).read_unaligned() });
     }
-    // Preserve support for entries without link-layer data and other Unix OSes.
-    if_nametoindex_or_zero(name)
+    0
 }
 
 fn if_nametoindex_or_zero(name: &str) -> u32 {
@@ -295,21 +327,21 @@ mod tests {
         let mut addr: libc::ifaddrs = unsafe { std::mem::zeroed() };
         addr.ifa_addr = std::ptr::addr_of_mut!(link).cast();
 
-        assert_eq!(super::interface_index(&addr, ""), 42);
+        assert_eq!(super::darwin_link_index(&addr), 42);
 
         link.sdl_index = 0;
-        assert_eq!(super::interface_index(&addr, ""), 0);
+        assert_eq!(super::darwin_link_index(&addr), 0);
         link.sdl_index = 42;
 
         // A short or non-link record must not be interpreted as sockaddr_dl.
         link.sdl_len = 3;
-        assert_eq!(super::interface_index(&addr, ""), 0);
+        assert_eq!(super::darwin_link_index(&addr), 0);
         link.sdl_len = std::mem::size_of::<libc::sockaddr_dl>() as u8;
         link.sdl_family = libc::AF_INET as libc::sa_family_t;
-        assert_eq!(super::interface_index(&addr, ""), 0);
+        assert_eq!(super::darwin_link_index(&addr), 0);
 
         addr.ifa_addr = std::ptr::null_mut();
-        assert_eq!(super::interface_index(&addr, ""), 0);
+        assert_eq!(super::darwin_link_index(&addr), 0);
     }
 
     #[test]
@@ -348,6 +380,84 @@ mod tests {
                 "ipv6_scope_ids length mismatch for {}",
                 iface.name
             );
+        }
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod apple_stats_tests {
+    use super::unix_interfaces_inner;
+    use std::{mem::zeroed, ptr};
+
+    // The first field allows the fake freeifaddrs to recover the owned fixture.
+    #[repr(C)]
+    struct Fixture {
+        entries: [libc::ifaddrs; 3],
+        addresses: [libc::sockaddr_storage; 3],
+        data: libc::if_data,
+    }
+
+    unsafe fn make_list(out: *mut *mut libc::ifaddrs, link_first: bool) -> libc::c_int {
+        let mut fixture: Box<Fixture> = Box::new(unsafe { zeroed() });
+        fixture.data.ifi_type = 6;
+        fixture.data.ifi_mtu = 1500;
+        fixture.data.ifi_ibytes = 123;
+        fixture.data.ifi_obytes = 0;
+        let families = if link_first {
+            [libc::AF_LINK, libc::AF_INET, libc::AF_INET6]
+        } else {
+            [libc::AF_INET, libc::AF_INET6, libc::AF_LINK]
+        };
+        for (i, family) in families.into_iter().enumerate() {
+            fixture.addresses[i].ss_family = family as _;
+            fixture.addresses[i].ss_len = match family {
+                libc::AF_LINK => size_of::<libc::sockaddr_dl>(),
+                libc::AF_INET => size_of::<libc::sockaddr_in>(),
+                _ => size_of::<libc::sockaddr_in6>(),
+            } as _;
+            fixture.entries[i].ifa_name = c"netdev-test".as_ptr().cast_mut();
+            fixture.entries[i].ifa_addr = ptr::from_mut(&mut fixture.addresses[i]).cast();
+            if family == libc::AF_LINK {
+                fixture.entries[i].ifa_data = ptr::from_mut(&mut fixture.data).cast();
+                let link = fixture.entries[i].ifa_addr.cast::<libc::sockaddr_dl>();
+                unsafe { (*link).sdl_index = 42 };
+            } else if family == libc::AF_INET6 {
+                let ip = fixture.entries[i].ifa_addr.cast::<libc::sockaddr_in6>();
+                let local = "fe80::1".parse::<std::net::Ipv6Addr>().unwrap();
+                unsafe { (*ip).sin6_addr.s6_addr = local.octets() };
+            }
+            if i + 1 < fixture.entries.len() {
+                fixture.entries[i].ifa_next = &mut fixture.entries[i + 1];
+            }
+        }
+        unsafe { *out = Box::into_raw(fixture).cast() };
+        0
+    }
+
+    unsafe extern "C" fn link_first(out: *mut *mut libc::ifaddrs) -> libc::c_int {
+        unsafe { make_list(out, true) }
+    }
+
+    unsafe extern "C" fn link_last(out: *mut *mut libc::ifaddrs) -> libc::c_int {
+        unsafe { make_list(out, false) }
+    }
+
+    unsafe extern "C" fn free_list(addrs: *mut libc::ifaddrs) {
+        drop(unsafe { Box::from_raw(addrs.cast::<Fixture>()) });
+    }
+
+    #[test]
+    fn enumeration_preserves_link_stats_in_both_address_orders() {
+        for get_list in [link_first, link_last] {
+            let ifaces = unix_interfaces_inner(get_list, free_list);
+            assert_eq!(ifaces.len(), 1);
+            assert_eq!(ifaces[0].index, 42);
+            assert_eq!(ifaces[0].ipv6_scope_ids, [42]);
+            assert_eq!(ifaces[0].if_type, crate::prelude::InterfaceType::Ethernet);
+            assert_eq!(ifaces[0].mtu, Some(1500));
+            let stats = ifaces[0].stats.as_ref().unwrap();
+            assert_eq!((stats.rx_bytes, stats.tx_bytes), (123, 0));
+            assert!(stats.timestamp.is_some());
         }
     }
 }
