@@ -5,22 +5,29 @@ All notable changes land here. This project follows
 
 ## Unreleased
 
-### Changed
-
-- Loopback TCP forwards using `/delta` now prefer v3 when the agent
-  advertises it. V3 can compress eligible cleartext SSE and WebSocket
-  replies without waiting for another event, and can reuse matching bytes
-  in supported `permessage-deflate` uploads without changing application
-  bytes. Already content-encoded SSE and TLS stay uncompressed. Existing
-  `/delta` commands still work with v2 agents or fall back to ordinary TCP
-  when delta is unavailable.
-
-## 0.16.1 — 2026-11-21
+## 0.17.0 — 2026-12-19
 
 ### Added
 
-- Opt in to upload compression per loopback TCP forward with `portl tcp -L
-  …/delta`. Replies still stream unchanged, and older agents use ordinary TCP.
+- Append `/delta` to a loopback TCP forward to compress eligible HTTP/1.1
+  JSON uploads, server-sent events (SSE), and WebSocket traffic in both
+  directions. For example: `portl tcp -L 127.0.0.1:18080:127.0.0.1:8080/delta app-peer`.
+  Portl preserves the original bytes and flushes replies as it reads them,
+  without waiting for the next event.
+- Reuse matching prefixes in supported `permessage-deflate` WebSocket
+  uploads without inflating or rewriting the frames. TLS traffic and
+  already content-encoded SSE pass through uncompressed by Portl.
+- Existing `/delta` forwards negotiate v3 automatically, fall back to
+  upload-only v2, or use ordinary TCP when neither is available. Forwards
+  without `/delta` are unchanged. See the [forwarding guide](docs/specs/080-cli.md#opt-in-streaming-compression-for-local-forwards)
+  for eligibility and limits.
+
+### Changed
+
+- Upgrade the iroh transport stack to 1.7 and refresh the patched network
+  monitors.
+
+## 0.16.1 — 2026-11-21
 
 ### Changed
 

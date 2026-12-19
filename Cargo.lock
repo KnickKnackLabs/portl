@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "docker-portl"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "portl-agent"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4173,7 +4173,7 @@ dependencies = [
 
 [[package]]
 name = "portl-cli"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "portl-core"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "age",
  "anyhow",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "portl-ffi"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek 2.2.0",
@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "portl-proto"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "iroh",
@@ -5675,7 +5675,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slicer-portl"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
