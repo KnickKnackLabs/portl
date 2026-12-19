@@ -13,7 +13,9 @@ use std::ops::Range;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::json;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flate2::{Compress, Compression, FlushCompress};
+use serde_json::{Value, json};
 use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::{ZSTD_e_end, ZSTD_e_flush};
 use zstd::zstd_safe::{self, CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer};
 
@@ -420,21 +422,106 @@ fn envelopes() -> Vec<String> {
         .collect()
 }
 
-fn http_fixtures(events: &[String]) -> Result<[Reads; 3]> {
+fn sse(events: impl IntoIterator<Item = String>) -> Reads {
     let mut identity = Reads::default();
     identity.push(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n");
-    let mut sample = String::new();
-    for (i, event) in events.iter().enumerate() {
+    for (i, event) in events.into_iter().enumerate() {
         if i % 37 == 0 {
             identity.push(b"3\r\n:\n\n\r\n");
         }
-        let packet = format!("{:x}\r\ndata: {event}\n\n\r\n", event.len() + 8);
+        let packet = format!("{:x}\r\n{event}\n\n\r\n", event.len() + 2);
         identity.push(packet.as_bytes());
-        if i < 64 {
-            writeln!(sample, "data: {event}\n")?;
-        }
     }
     identity.push(b"0\r\nX-Checksum: fixture-end\r\n\r\n");
+    identity
+}
+
+const TEXT: &str = "The first train leaves Zürich at 06:48. Change at Basel for platform 12, \
+    then follow the blue signs marked Sortie. 東京駅では東口を利用してください。 \
+    Hãy giữ vé đến cuối hành trình. If the connection is cancelled, send the booking \
+    reference and a screenshot of the departure board to the service desk.";
+
+fn chat() -> Reads {
+    let chunks = TEXT
+        .split_inclusive(' ')
+        .map(|word| (json!({"content": word}), None))
+        .chain([(json!({}), Some("stop"))])
+        .map(|(delta, finish)| {
+            let chunk = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk",
+                "model":"synthetic","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            format!("data: {chunk}")
+        });
+    sse(chunks.chain(["data: [DONE]".into()]))
+}
+
+fn anthropic() -> Reads {
+    let mut events = Vec::new();
+    let mut emit = |kind: &str, mut data: Value| {
+        data["type"] = kind.into();
+        events.push(format!("event: {kind}\ndata: {data}"));
+    };
+    emit(
+        "message_start",
+        json!({"message":{"id":"msg_fixture","type":"message",
+        "role":"assistant","model":"synthetic","content":[]}}),
+    );
+    emit(
+        "content_block_start",
+        json!({"index":0,"content_block":{"type":"thinking","thinking":""}}),
+    );
+    for thought in [
+        "Check local time",
+        " across the border.",
+        " Verify the revised timetable.",
+    ] {
+        emit(
+            "content_block_delta",
+            json!({"index":0,"delta":{"type":"thinking_delta","thinking":thought}}),
+        );
+    }
+    let signature = STANDARD.encode(noise(1536));
+    emit(
+        "content_block_delta",
+        json!({"index":0,"delta":{"type":"signature_delta","signature":signature}}),
+    );
+    emit("content_block_stop", json!({"index":0}));
+    emit(
+        "content_block_start",
+        json!({"index":1,"content_block":{"type":"text","text":""}}),
+    );
+    for word in TEXT.split_inclusive(' ') {
+        emit(
+            "content_block_delta",
+            json!({"index":1,"delta":{"type":"text_delta","text":word}}),
+        );
+    }
+    emit("content_block_stop", json!({"index":1}));
+    emit(
+        "content_block_start",
+        json!({"index":2,"content_block":{"type":"tool_use",
+        "id":"toolu_fixture","name":"departures","input":{}}}),
+    );
+    for part in [r#"{"from":"Zür"#, r#"ich","to":"Basel","#, r#""hour":6}"#] {
+        emit(
+            "content_block_delta",
+            json!({"index":2,"delta":{"type":"input_json_delta","partial_json":part}}),
+        );
+    }
+    emit("content_block_stop", json!({"index":2}));
+    emit(
+        "message_delta",
+        json!({"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":128}}),
+    );
+    emit("message_stop", json!({}));
+    sse(events)
+}
+
+fn http_fixtures(events: &[String]) -> Result<[Reads; 3]> {
+    let identity = sse(events.iter().map(|event| format!("data: {event}")));
+    let mut sample = String::new();
+    for event in events.iter().take(64) {
+        writeln!(sample, "data: {event}\n")?;
+    }
 
     let payload = zstd::stream::encode_all(sample.as_bytes(), 1)?;
     let mut encoded = Reads::default();
@@ -449,21 +536,10 @@ fn http_fixtures(events: &[String]) -> Result<[Reads; 3]> {
     Ok([identity, encoded, plain])
 }
 
-fn ws_fixtures(events: &[String]) -> Result<[Reads; 2]> {
-    const HEAD: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-    let mut mixed = Reads::default();
-    mixed.push(HEAD);
-    for (i, event) in events.iter().enumerate() {
-        if i % 37 == 0 {
-            mixed.push(&[0x89, 0, 0x8a, 0]);
-        }
-        mixed.frame(0x81, event.as_bytes())?;
-    }
-    mixed.push(&[0x88, 0]);
+const PMD: &str = "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n";
 
-    let mut entropy = Reads::default();
-    entropy.push(HEAD);
-    let mut payload = vec![0; 12 * LIMIT];
+fn noise(len: usize) -> Vec<u8> {
+    let mut payload = vec![0; len];
     let mut state = 0x1234_5678_90ab_cdef_u64;
     for bytes in payload.chunks_exact_mut(8) {
         state ^= state << 13;
@@ -471,35 +547,102 @@ fn ws_fixtures(events: &[String]) -> Result<[Reads; 2]> {
         state ^= state << 17;
         bytes.copy_from_slice(&state.to_be_bytes());
     }
+    payload
+}
+
+fn ws_fixtures(events: &[String]) -> Result<[Reads; 3]> {
+    const HEAD: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    let mut mixed = Reads::default();
+    let mut pmd = Reads::default();
+    let mut entropy = Reads::default();
+    mixed.push(format!("{HEAD}\r\n").as_bytes());
+    pmd.push(format!("{HEAD}{PMD}\r\n").as_bytes());
+    entropy.push(&mixed.data);
+    let mut deflate = Compress::new(Compression::default(), false);
+    let mut wire = Vec::new();
+    for (i, event) in events.iter().enumerate() {
+        if i % 37 == 0 {
+            for fixture in [&mut mixed, &mut pmd] {
+                fixture.push(&[0x89, 0, 0x8a, 0]);
+            }
+        }
+        mixed.frame(0x81, event.as_bytes())?;
+        // RFC 7692: reset between messages, omit the sync-flush marker and set RSV1.
+        deflate.reset();
+        wire.clear();
+        wire.reserve(event.len() + 64);
+        deflate.compress_vec(event.as_bytes(), &mut wire, FlushCompress::Sync)?;
+        ensure!(
+            deflate.total_in() == u64::try_from(event.len())? && wire.len() < wire.capacity(),
+            "short PMD flush"
+        );
+        let data = wire
+            .strip_suffix(&[0, 0, 0xff, 0xff])
+            .context("PMD flush marker")?;
+        pmd.frame(0xc1, data)?;
+    }
+    mixed.push(&[0x88, 0]);
+    pmd.push(&[0x88, 0]);
+
+    let payload = noise(12 * LIMIT);
+    let mut counts = [0.0_f64; 256];
+    for &byte in &payload {
+        counts[usize::from(byte)] += 1.0;
+    }
+    let n = counts.iter().sum::<f64>();
+    let h: f64 = counts
+        .into_iter()
+        .filter(|&c| c > 0.0)
+        .map(|c| -(c / n) * (c / n).log2())
+        .sum();
+    println!(
+        "ws-entropy binary payload: empirical marginal entropy estimate={h:.5} bits/byte, {:.1} B (not a compression bound)",
+        h * n / 8.0
+    );
     entropy.frame(0x82, &payload)?;
     entropy.push(&[0x88, 0]);
-    Ok([mixed, entropy])
+    Ok([mixed, pmd, entropy])
 }
 
 fn builtin() -> Result<()> {
-    const UPGRADE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: example.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    const UPGRADE: &str = "GET /ws HTTP/1.1\r\nHost: example.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     let events = envelopes();
     let [identity, encoded, plain] = http_fixtures(&events)?;
-    let [mixed, entropy] = ws_fixtures(&events)?;
+    let chat = chat();
+    let anthropic = anthropic();
+    let [mixed, pmd, entropy] = ws_fixtures(&events)?;
     for (shape, coalesced) in [("paced-shape", false), ("coalesced-8k", true)] {
         let exchange = || Exchange::new(History::default(), "example.invalid", 8317, Version::V3);
-        let http = exchange();
-        let mut profile = Profile::new();
-        for reply in [&identity, &encoded, &plain, &identity] {
-            http.plain(false);
-            reply.replay(&mut profile, &http, coalesced)?;
+        for (case, replies) in [
+            ("http-mixed", &[&identity, &encoded, &plain, &identity][..]),
+            ("sse-chat", &[&chat][..]),
+            ("sse-anthropic", &[&anthropic][..]),
+        ] {
+            let http = exchange();
+            let mut profile = Profile::new();
+            for reply in replies {
+                http.plain(false);
+                reply.replay(&mut profile, &http, coalesced)?;
+            }
+            ensure!(
+                profile.records.compressed > 0,
+                "HTTP fixture never compressed"
+            );
+            profile.report(case, shape)?;
         }
-        ensure!(
-            profile.records.compressed > 0,
-            "HTTP fixture never compressed"
-        );
-        profile.report("http-mixed", shape)?;
-        for (case, fixture) in [("ws-mixed", &mixed), ("ws-entropy", &entropy)] {
+        for (case, fixture, extension) in [
+            ("ws-mixed", &mixed, ""),
+            ("ws-pmd", &pmd, PMD),
+            ("ws-entropy", &entropy, ""),
+        ] {
             let ws = exchange();
-            ws.raw(UPGRADE);
+            ws.raw(format!("{UPGRADE}{extension}\r\n").as_bytes());
             let mut profile = Profile::new();
             fixture.replay(&mut profile, &ws, coalesced)?;
-            ensure!(profile.eligible > 0, "WS fixture never upgraded");
+            ensure!(
+                profile.eligible > 0 && ws.allows_masked() == (extension == PMD),
+                "WS fixture negotiation"
+            );
             profile.report(case, shape)?;
         }
     }

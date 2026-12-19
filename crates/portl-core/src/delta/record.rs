@@ -148,14 +148,47 @@ async fn prepare(
     .await
 }
 
+// Only a complete POST head in its own R preserves a request boundary. Once
+// the stream goes opaque (including an upgrade), never search it for HTTP.
+enum RawState {
+    Boundary,
+    Body(u64),
+    Opaque,
+}
+
+impl RawState {
+    fn observe(&mut self, exchange: &Exchange, bytes: &[u8], on_opaque: impl FnOnce()) {
+        *self = match *self {
+            Self::Boundary => {
+                if exchange.version == Version::V3
+                    && let Some(len) = upload::streamed_post_len(bytes)
+                {
+                    exchange.plain(false);
+                    Self::Body(len)
+                } else {
+                    on_opaque();
+                    Self::Opaque
+                }
+            }
+            Self::Body(left) => match left.checked_sub(bytes.len() as u64) {
+                Some(0) => Self::Boundary,
+                Some(remaining) => Self::Body(remaining),
+                None => {
+                    exchange.bypass();
+                    Self::Opaque
+                }
+            },
+            Self::Opaque => return,
+        };
+    }
+}
+
 async fn write_raw<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    exchange: &Exchange,
     stats: &mut Stats,
     mut head: &[u8],
     mut body: &[u8],
 ) -> Result<()> {
-    exchange.bypass();
     while !head.is_empty() || !body.is_empty() {
         let (part, rest) = body.split_at(body.len().min(MAX_RAW - head.len()));
         let len = head.len() + part.len();
@@ -235,13 +268,15 @@ pub(super) async fn encode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .with_upgrade(exchange.upgrade.clone());
     let mut attempts = Attempts::default();
     let stats = &mut attempts.stats;
+    let mut raw_state = RawState::Boundary;
     let mut ws = None;
     let mut pmd = None;
     while let Some(upload) = reader.next().await? {
         tokio::task::consume_budget().await;
         let (tag, head, body, seq, anchor) = match upload {
             Upload::Raw(bytes) => {
-                write_raw(writer, exchange, stats, &[], &bytes).await?;
+                raw_state.observe(exchange, &bytes, || exchange.bypass());
+                write_raw(writer, stats, &[], &bytes).await?;
                 continue;
             }
             Upload::Masked { head, body } => {
@@ -290,7 +325,7 @@ pub(super) async fn encode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             write_plain(writer, exchange, stats, &head, &body).await?;
             "plain"
         } else {
-            write_raw(writer, exchange, stats, &head, &body).await?;
+            write_raw(writer, stats, &head, &body).await?;
             "raw"
         };
         macro_rules! log_upload {
@@ -461,6 +496,7 @@ async fn read_framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if tag == HTTP {
         exchange.begin(seq, body);
     } else {
+        exchange.websocket();
         *ws = Some(ws_anchor(seq, body));
     }
     writer.write_all_buf(&mut Buf::chain(head, wire)).await?;
@@ -473,11 +509,20 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     exchange: &Exchange,
 ) -> Result<()> {
     let mut raw = BytesMut::new();
+    let mut raw_state = RawState::Boundary;
     let mut ws = None;
     let mut pmd = None;
     loop {
         tokio::task::consume_budget().await;
-        match reader.read_u8().await? {
+        let tag = reader.read_u8().await?;
+        if matches!(tag, WS | MASKED) {
+            raw_state = RawState::Opaque;
+        } else if matches!(tag, HTTP | PLAIN) && matches!(raw_state, RawState::Body(_)) {
+            // Framed HTTP interrupting an opaque body cannot restore its boundary.
+            exchange.bypass();
+            raw_state = RawState::Opaque;
+        }
+        match tag {
             END => {
                 ensure!(reader.read(&mut [0]).await? == 0, "data after delta end");
                 return Ok(());
@@ -487,14 +532,14 @@ pub(super) async fn decode<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 ensure!((1..=MAX_RAW).contains(&len), "invalid raw record length");
                 raw.clear();
                 read_part(&mut reader, &mut raw, len).await?;
-                exchange.raw(&raw);
+                raw_state.observe(exchange, &raw, || exchange.raw(&raw));
                 writer.write_all(&raw).await?;
             }
             PLAIN => read_plain(&mut reader, writer, exchange).await?,
-            tag @ (HTTP | WS) => {
+            HTTP | WS => {
                 read_framed(tag, &mut reader, writer, exchange, &mut ws).await?;
             }
-            MASKED if exchange.version == Version::V3 => {
+            MASKED if exchange.allows_masked() => {
                 read_framed(MASKED, &mut reader, writer, exchange, &mut pmd).await?;
             }
             _ => bail!("unknown delta record"),

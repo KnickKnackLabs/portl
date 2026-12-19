@@ -182,7 +182,7 @@ impl History {
 enum Stream {
     Idle,
     Reserved(u64),
-    Switching(upload::Switch),
+    Switching,
     Upgraded(Kind),
     Pending(u64),
     Skipping(Response),
@@ -213,15 +213,22 @@ fn history_disabled(reason: &'static str) {
     );
 }
 
+struct ExchangeState {
+    stream: Stream,
+    // Losing HTTP reply correlation doesn't necessarily end request parsing.
+    // Only the first opaque upload may itself be a complete upgrade request.
+    opaque_upload: bool,
+}
+
 pub(super) struct Exchange {
     pub(super) upgrade: upload::UpgradeObserver,
     pub(super) version: Version,
     history: History,
     host: Arc<str>,
     port: u16,
-    // Always take this stream's lock before the pool, never the reverse. No
-    // stream can block unrelated streams while parsing a response or doing I/O.
-    stream: Mutex<Stream>,
+    // Take the stream lock before either the pool or upgrade observer. Never
+    // hold the pool while observing a reply or a stream lock across I/O.
+    state: Mutex<ExchangeState>,
 }
 
 impl Exchange {
@@ -232,7 +239,10 @@ impl Exchange {
             history,
             host: Arc::from(host),
             port,
-            stream: Mutex::new(Stream::Idle),
+            state: Mutex::new(ExchangeState {
+                stream: Stream::Idle,
+                opaque_upload: false,
+            }),
         }
     }
 
@@ -244,15 +254,15 @@ impl Exchange {
         }
     }
 
-    fn stream(&self) -> MutexGuard<'_, Stream> {
-        self.stream.lock().expect("HTTP exchange mutex poisoned")
+    fn state(&self) -> MutexGuard<'_, ExchangeState> {
+        self.state.lock().expect("HTTP exchange mutex poisoned")
     }
 
     pub(super) fn reserve(&self, scope: Option<Scope>) -> (u64, Option<Anchor>) {
-        let mut stream = self.stream();
+        let stream = &mut self.state().stream;
         let Stream::Idle = *stream else {
             // Pipelining breaks the one-request/one-response correspondence.
-            self.disable(&mut stream, "pipeline");
+            self.disable(stream, "pipeline");
             return (0, None);
         };
         let Some(scope) = scope else {
@@ -270,7 +280,7 @@ impl Exchange {
             ensure!(base == 0, "untracked HTTP request cannot use a base");
             return Ok(None);
         }
-        let mut stream = self.stream();
+        let stream = &mut self.state().stream;
         if !matches!(*stream, Stream::Idle | Stream::Surplus) {
             bail!("unexpected HTTP history on untracked stream");
         }
@@ -315,7 +325,7 @@ impl Exchange {
     }
 
     pub(super) fn plain(&self, head_only: bool) {
-        let mut stream = self.stream();
+        let stream = &mut self.state().stream;
         match *stream {
             Stream::Idle => {}
             // Only the client can fall back during compression. Neither peer
@@ -333,7 +343,7 @@ impl Exchange {
                 return;
             }
             _ => {
-                self.disable(&mut stream, "pipeline");
+                self.disable(stream, "pipeline");
                 return;
             }
         }
@@ -345,7 +355,7 @@ impl Exchange {
             self.plain(false);
             return;
         }
-        let mut stream = self.stream();
+        let stream = &mut self.state().stream;
         if matches!(*stream, Stream::Disabled(Some(current)) if current == seq) {
             // Correlation was lost during compression. Commit the eviction
             // without retaining a body; only a based record needs the pin.
@@ -397,44 +407,64 @@ impl Exchange {
                     }
                 })
             }
-            Stream::Idle | Stream::Skipping(_) | Stream::Switching(_) | Stream::Upgraded(_) => None,
+            Stream::Idle | Stream::Skipping(_) | Stream::Switching | Stream::Upgraded(_) => None,
         };
         *stream = Stream::Disabled(pin);
         history_disabled(reason);
     }
 
     pub(super) fn bypass(&self) {
-        self.disable(&mut self.stream(), "raw");
+        let mut state = self.state();
+        state.opaque_upload = true;
+        self.disable(&mut state.stream, "raw");
+    }
+
+    pub(super) fn allows_masked(&self) -> bool {
+        self.version == Version::V3 && self.upgrade.allows_masked()
+    }
+
+    // W is also valid without a scoped upgrade (notably on v2). It must not
+    // let a pending HTTP response publish a dictionary or open a new scope.
+    pub(super) fn websocket(&self) {
+        let mut state = self.state();
+        if !matches!(state.stream, Stream::Upgraded(_)) {
+            state.opaque_upload = true;
+            self.disable(&mut state.stream, "raw");
+        }
     }
 
     // Agent only, before dispatch. A switch request must be a whole raw
     // record at a trusted HTTP boundary. Later raw frames (including control
     // frames) are not new requests and must not cancel the watcher or scope.
     pub(super) fn raw(&self, bytes: &[u8]) {
-        let mut stream = self.stream();
-        match *stream {
-            Stream::Switching(_) | Stream::Upgraded(_) => return,
-            Stream::Idle if self.version == Version::V3 => {
-                if let Some(switch) = upload::upgrade_request(bytes) {
-                    *stream = Stream::Switching(switch);
-                    return;
-                }
-            }
-            _ => {}
+        let mut state = self.state();
+        if mem::replace(&mut state.opaque_upload, true) {
+            return;
         }
-        self.disable(&mut stream, "raw");
+        if self.version == Version::V3
+            && let Some(switch) = upload::upgrade_request(bytes)
+        {
+            // Even after a failed HTTP reply, the peer can negotiate M.
+            // Only an idle exchange may also promote the download.
+            self.upgrade.arm(switch);
+            if matches!(state.stream, Stream::Idle) {
+                state.stream = Stream::Switching;
+                return;
+            }
+        }
+        self.disable(&mut state.stream, "raw");
     }
 
     pub(super) fn observe(&self, bytes: &[u8]) -> Span {
-        self.upgrade.observe(bytes);
         if bytes.is_empty() {
             return Span::RAW;
         }
-        let mut stream = self.stream();
-        match &mut *stream {
+        let stream = &mut self.state().stream;
+        let upgrade = self.upgrade.observe(bytes);
+        match stream {
             Stream::Pending(seq) => {
                 let seq = *seq;
-                self.observe_pending(&mut stream, seq, bytes)
+                self.observe_pending(stream, seq, bytes)
             }
             Stream::Skipping(response) => {
                 let (outcome, span) = response.feed(bytes);
@@ -443,19 +473,19 @@ impl Exchange {
                     Outcome::Discard { surplus } => *stream = Stream::after_response(surplus),
                     Outcome::Complete(_) => *stream = Stream::Idle,
                     Outcome::CompleteWithSurplus(_) => *stream = Stream::after_response(true),
-                    Outcome::Unsupported => self.disable(&mut stream, "unsupported_response"),
+                    Outcome::Unsupported => self.disable(stream, "unsupported_response"),
                 }
                 span
             }
-            Stream::Switching(switch) => {
-                let Some((start, negotiated)) = switch.observe(bytes) else {
+            Stream::Switching => {
+                let Some((start, negotiated)) = upgrade else {
                     return Span::RAW;
                 };
                 let kind = match negotiated {
                     upload::Negotiated::Plain => Kind::Ws,
                     upload::Negotiated::Pmd { .. } => Kind::Pmd,
                     upload::Negotiated::Unsupported => {
-                        self.disable(&mut stream, "unsupported_upgrade");
+                        self.disable(stream, "unsupported_upgrade");
                         return Span::RAW;
                     }
                 };
@@ -468,7 +498,7 @@ impl Exchange {
                 Span::RAW
             }
             Stream::Reserved(_) => {
-                self.disable(&mut stream, "early_response");
+                self.disable(stream, "early_response");
                 Span::RAW
             }
             Stream::Surplus | Stream::Disabled(_) => Span::RAW,
@@ -530,7 +560,7 @@ impl Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         if let Stream::Reserved(seq) | Stream::Pending(seq) | Stream::Disabled(Some(seq)) =
-            *self.stream()
+            self.state().stream
         {
             self.history.invalidate(seq);
         }
@@ -813,6 +843,7 @@ mod tests {
             client.plain(false);
             client.observe(RESPONSE);
             assert_eq!(socket(&history).reserve(Some(CALLER)).0, 0);
+            client.websocket();
             let mut active = Vec::new();
             for caller in 2..=8 {
                 let other = socket(&history);
@@ -1105,36 +1136,104 @@ mod tests {
     const SWITCH: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
         Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
     const PMD: &str = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+    const PMD_RESET: &str =
+        "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n";
 
     #[test]
     fn switch_at_every_split_keeps_coalesced_frames_and_later_controls_in_scope() {
         let frames = b"\x89\x00\x81\x02ok";
-        for (extension, kind) in [("", Kind::Ws), (PMD, Kind::Pmd)] {
+        for (extension, kind, masked) in [
+            ("", Kind::Ws, false),
+            (PMD, Kind::Pmd, false),
+            (PMD_RESET, Kind::Pmd, true),
+        ] {
             let request = format!("{GET}{extension}\r\n");
             let head = format!("{SWITCH}{extension}\r\n");
             let wire = [head.as_bytes(), frames].concat();
             for split in 0..=wire.len() {
                 let agent = streaming(&History::default());
                 agent.raw(request.as_bytes());
+                assert!(!agent.allows_masked());
                 assert_eq!(
                     agent.observe(&wire[..split]),
                     Span::new(kind, head.len()..split)
                 );
+                assert_eq!(agent.allows_masked(), masked && split >= head.len());
                 agent.raw(b"\x89\x80mask");
                 assert_eq!(
                     agent.observe(&wire[split..]),
                     Span::new(kind, head.len().saturating_sub(split)..wire.len() - split),
                 );
+                assert_eq!(agent.allows_masked(), masked);
+                agent.websocket();
                 agent.raw(b"\x8a\x80mask");
                 assert_eq!(agent.observe(frames), Span::new(kind, 0..frames.len()));
+                assert_eq!(agent.allows_masked(), masked);
             }
         }
+    }
+
+    #[test]
+    fn disabled_http_can_verify_masked_uploads_but_never_promote_replies() -> Result<()> {
+        let history = History::default();
+        let failed = streaming(&history);
+        failed.plain(false);
+        let unsupported = b"HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n";
+        assert_eq!(failed.observe(unsupported), Span::RAW);
+
+        let superseded = streaming(&history);
+        superseded.lookup(1, 0)?;
+        superseded.begin(1, Bytes::from_static(REQUEST));
+        let replacement = streaming(&history);
+        replacement.lookup(9, 0)?;
+        assert_eq!(superseded.observe(RESPONSE), Span::RAW);
+
+        let request = format!("{GET}{PMD_RESET}\r\n");
+        let reply = format!("{SWITCH}{PMD_RESET}\r\nframes");
+        for agent in [failed, superseded] {
+            assert_eq!(agent.observe(reply.as_bytes()), Span::RAW);
+            agent.raw(request.as_bytes());
+            assert!(!agent.allows_masked());
+            assert_eq!(agent.observe(SWITCH.as_bytes()), Span::RAW);
+            assert!(!agent.allows_masked());
+            agent.raw(b"\x89\x80mask");
+            assert_eq!(agent.observe(&reply.as_bytes()[SWITCH.len()..]), Span::RAW);
+            assert!(agent.allows_masked());
+            agent.websocket();
+            agent.raw(format!("{GET}\r\n").as_bytes());
+            assert!(agent.allows_masked());
+            assert_eq!(agent.observe(b"more frames"), Span::RAW);
+            assert!(!replacement.allows_masked());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_websocket_stops_http_publication_and_pending_switches() -> Result<()> {
+        for agent in [socket(&History::default()), streaming(&History::default())] {
+            agent.lookup(1, 0)?;
+            agent.begin(1, Bytes::from_static(REQUEST));
+            let (prefix, end) = RESPONSE.split_at(RESPONSE.len() - 1);
+            agent.observe(prefix);
+            agent.websocket();
+            assert_eq!(agent.observe(end), Span::RAW);
+            assert!(streaming(&agent.history).lookup(9, 1).is_err());
+        }
+        let agent = streaming(&History::default());
+        agent.raw(format!("{GET}\r\n").as_bytes());
+        assert_eq!(agent.observe(SWITCH.as_bytes()), Span::RAW);
+        agent.websocket();
+        assert_eq!(agent.observe(b"\r\nframes"), Span::RAW);
+        assert_eq!(agent.observe(b"more frames"), Span::RAW);
+        Ok(())
     }
 
     #[test]
     fn raw_streams_cannot_resynchronize_on_upgrade_like_bytes() {
         let request = format!("{GET}\r\n");
         let accepted = format!("{SWITCH}\r\nframes");
+        let retry = format!("{GET}{PMD_RESET}\r\n");
+        let reset = format!("{SWITCH}{PMD_RESET}\r\nframes");
         for reply in [
             format!("{SWITCH}{PMD}\r\nframes"),
             format!("{SWITCH}Sec-WebSocket-Extensions: unknown\r\n\r\nframes"),
@@ -1147,12 +1246,18 @@ mod tests {
             assert_eq!(agent.observe(reply.as_bytes()), Span::RAW);
             agent.raw(request.as_bytes());
             assert_eq!(agent.observe(accepted.as_bytes()), Span::RAW);
+            agent.raw(retry.as_bytes());
+            assert_eq!(agent.observe(reset.as_bytes()), Span::RAW);
+            assert!(!agent.allows_masked());
         }
         for agent in [socket(&History::default()), streaming(&History::default())] {
             agent.raw(GET.as_bytes());
             agent.raw(b"\r\n");
             agent.raw(request.as_bytes());
             assert_eq!(agent.observe(accepted.as_bytes()), Span::RAW);
+            agent.raw(retry.as_bytes());
+            assert_eq!(agent.observe(reset.as_bytes()), Span::RAW);
+            assert!(!agent.allows_masked());
         }
         let v2 = socket(&History::default());
         v2.raw(request.as_bytes());

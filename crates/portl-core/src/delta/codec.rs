@@ -62,20 +62,27 @@ impl Anchor {
     }
 }
 
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
-    let limit = a.len().min(b.len());
+pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let mut end = a.len().min(b.len());
     let mut offset = 0;
-    while offset < limit {
-        let end = (offset + 65_536).min(limit);
-        if a[offset..end] != b[offset..end] {
-            break;
+    // Skip equal blocks with bulk comparisons, then narrow the first mismatch
+    // to one small block before scanning individual bytes.
+    for width in [65_536, 1024] {
+        while offset < end {
+            let next = (offset + width).min(end);
+            if a[offset..next] != b[offset..next] {
+                end = next;
+                break;
+            }
+            offset = next;
         }
-        offset = end;
-    }
-    while offset < limit && a[offset] == b[offset] {
-        offset += 1;
     }
     offset
+        + a[offset..end]
+            .iter()
+            .zip(&b[offset..end])
+            .take_while(|(x, y)| x == y)
+            .count()
 }
 
 fn checked(result: zstd_safe::SafeResult) -> Result<usize> {

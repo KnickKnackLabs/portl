@@ -4241,6 +4241,7 @@ dependencies = [
  "crypto_secretbox",
  "directories",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "futures-util",
  "hex",
  "hkdf 0.12.4",

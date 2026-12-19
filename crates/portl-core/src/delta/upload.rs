@@ -77,7 +77,7 @@ pub(super) struct UploadReader<R> {
     pending: BytesMut,
     body: BytesMut,
     upgrade: Option<UpgradeObserver>,
-    // Stream unsupported frames and timed-out bodies only to their known end.
+    // Drain opaque bodies and frames only to their known end.
     raw_left: u64,
 }
 
@@ -155,7 +155,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             Err(_) => return Ok(Some(self.passthrough("prefix_timeout"))),
         };
         match self.mode {
-            Mode::Http => match classify(&self.pending[..n], true) {
+            Mode::Http => match classify(&self.pending[..n], self.version, true) {
                 Some(Http::Upgrade(switch)) => Ok(Some(self.upgrade_head(n, switch))),
                 Some(Http::Plain) if self.pending.len() == n => Ok(Some(Upload::PlainHttp {
                     head: mem::take(&mut self.pending).freeze(),
@@ -163,6 +163,12 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
                 // Bytes beyond this request could belong to a pipeline. Don't guess.
                 Some(Http::Post { len, scope }) if self.pending.len() <= n + len => {
                     self.message(n, len, Payload::Http(scope)).await
+                }
+                Some(Http::StreamedPost(len)) if (self.pending.len() - n) as u64 <= len => {
+                    // The exact head is one R record. Leave any prefetched body
+                    // bytes in pending and limit all subsequent reads to its end.
+                    self.raw_left = len;
+                    Ok(Some(Upload::Raw(self.pending.split_to(n).freeze())))
                 }
                 Some(_) => Ok(Some(self.passthrough("http_surplus"))),
                 None => Ok(Some(self.passthrough("unsupported_http"))),
@@ -382,15 +388,29 @@ enum Http {
     Plain,
     Upgrade(Switch),
     Post { len: usize, scope: Option<[u8; 32]> },
+    StreamedPost(u64),
 }
 
+// A regular JSON POST also uses this wire shape on a body timeout or EOF.
+pub(super) fn streamed_post_len(head: &[u8]) -> Option<u64> {
+    if !head.starts_with(b"POST /") {
+        return None;
+    }
+    match classify(head, Version::V3, false)? {
+        Http::Post { len, .. } => Some(len as u64),
+        Http::StreamedPost(len) => Some(len),
+        _ => None,
+    }
+}
+
+// Structured HTTP records keep the same eligibility and caps in both versions.
 pub(super) fn valid_http(head: &[u8], len: usize) -> bool {
-    matches!(classify(head, false), Some(Http::Post { len: n, .. }) if n == len)
+    matches!(classify(head, Version::V2, false), Some(Http::Post { len: n, .. }) if n == len)
 }
 
 pub(super) fn valid_plain_http(head: &[u8], len: usize) -> bool {
     if len == 0 {
-        matches!(classify(head, false), Some(Http::Plain))
+        matches!(classify(head, Version::V2, false), Some(Http::Plain))
     } else {
         valid_http(head, len)
     }
@@ -410,7 +430,7 @@ fn complete_head(head: &[u8]) -> bool {
             .all(|line| line.ends_with(b"\r\n"))
 }
 
-fn unique_headers(headers: &mut [Header<'_>]) -> bool {
+fn unique_headers(headers: &mut [Header<'_>], repeatable: impl Fn(&str) -> bool) -> bool {
     // Sort the parser's references, never the wire bytes. This also establishes
     // a canonical order for the scope without allocating a second header list.
     headers.sort_unstable_by(|a, b| {
@@ -421,7 +441,7 @@ fn unique_headers(headers: &mut [Header<'_>]) -> bool {
     });
     headers
         .windows(2)
-        .all(|pair| !pair[0].name.eq_ignore_ascii_case(pair[1].name))
+        .all(|pair| !pair[0].name.eq_ignore_ascii_case(pair[1].name) || repeatable(pair[0].name))
 }
 
 fn header<'a>(headers: &[Header<'a>], name: &str) -> Option<&'a [u8]> {
@@ -446,7 +466,7 @@ fn upgrade_connection(connection: &[u8]) -> bool {
     upgrade
 }
 
-fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
+fn classify(head: &[u8], version: Version, with_scope: bool) -> Option<Http> {
     if !HTTP_PREFIXES.iter().any(|p| head.starts_with(p)) || !complete_head(head) {
         return None;
     }
@@ -462,7 +482,7 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
     let headers = req.headers;
     // Only known identity fields may contain '_': never normalize aliases of
     // framing, encoding or upgrade fields into a different interpretation.
-    if !unique_headers(headers)
+    if !unique_headers(headers, |_| false)
         || headers.iter().any(|h| {
             (h.name.contains('_') && !named(h.name, &["session_id", "conversation_id"]))
                 || named(h.name, &["expect", "transfer-encoding", "te", "trailer"])
@@ -476,7 +496,14 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
         || host.contains(&b'@')
         || host.contains(&b',')
         || http::uri::Authority::try_from(host).is_err()
-        || get("content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case(b"identity"))
+    {
+        return None;
+    }
+    let encoding = get("content-encoding").filter(|v| !v.eq_ignore_ascii_case(b"identity"));
+    if let Some(value) = encoding
+        && (version != Version::V3
+            || req.method != Some("POST")
+            || !value.split(|&b| b == b',').all(|v| token(v.trim_ascii())))
     {
         return None;
     }
@@ -493,7 +520,7 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
         {
             return None;
         }
-        return Switch::new(headers).map(Http::Upgrade);
+        return Switch::new(headers, version).map(Http::Upgrade);
     }
     if extensions.is_some()
         || connection.is_some_and(|v| {
@@ -507,18 +534,16 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
     }
     let length = length?;
     if length == b"0" {
-        return Some(Http::Plain);
+        return encoding.is_none().then_some(Http::Plain);
     }
-    if !json_type(get("content-type")?)
-        || length.starts_with(b"0")
-        || !length.iter().all(u8::is_ascii_digit)
-    {
+    if length.starts_with(b"0") || !length.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let len = str::from_utf8(length).ok()?.parse().ok()?;
-    if len > MAX_BODY {
-        return None;
+    let len = str::from_utf8(length).ok()?.parse::<u64>().ok()?;
+    if len > MAX_BODY as u64 || encoding.is_some() || !get("content-type").is_some_and(json_type) {
+        return (version == Version::V3).then_some(Http::StreamedPost(len));
     }
+    let len = usize::try_from(len).ok()?;
     let scope = if with_scope {
         request_scope(path, headers)
     } else {
@@ -727,6 +752,7 @@ fn extension(value: &[u8], offer: bool) -> Option<Extension> {
 }
 
 pub(super) struct Switch {
+    version: Version,
     accept: [u8; 28],
     offered: Option<Vec<Deflate>>,
     protocols: Vec<[u8; 32]>,
@@ -737,14 +763,14 @@ pub(super) fn upgrade_request(head: &[u8]) -> Option<Switch> {
     if !head.starts_with(b"GET /") {
         return None;
     }
-    match classify(head, false)? {
+    match classify(head, Version::V3, false)? {
         Http::Upgrade(switch) => Some(switch),
         _ => None,
     }
 }
 
 impl Switch {
-    fn new(headers: &[Header<'_>]) -> Option<Self> {
+    fn new(headers: &[Header<'_>], version: Version) -> Option<Self> {
         let key = header(headers, "sec-websocket-key")?;
         if BASE64_STANDARD.decode_slice(key, &mut [0; 18]) != Ok(16) {
             return None;
@@ -783,6 +809,7 @@ impl Switch {
             }
         }
         Some(Self {
+            version,
             accept,
             offered,
             protocols,
@@ -817,12 +844,21 @@ impl Switch {
     fn negotiate(&self, head: &[u8]) -> Option<Negotiated> {
         let mut slots = [httparse::EMPTY_HEADER; 96];
         let mut reply = httparse::Response::new(&mut slots);
+        // Proxies may append metadata such as Via or Vary. Never merge
+        // negotiation fields; framing and sensitive fields are forbidden below.
+        let repeatable = |name: &str| {
+            self.version == Version::V3
+                && !named(name, &["connection", "upgrade", "host"])
+                && !name
+                    .get(.."sec-websocket-".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-websocket-"))
+        };
         if !head.starts_with(b"HTTP/1.1 101 ")
             || !complete_head(head)
             || reply.parse(head).ok()? != Status::Complete(head.len())
             || reply.version != Some(1)
             || reply.code != Some(101)
-            || !unique_headers(reply.headers)
+            || !unique_headers(reply.headers, repeatable)
             || reply.headers.iter().any(|h| {
                 h.name.contains('_')
                     || sensitive(h.name)
@@ -847,6 +883,7 @@ impl Switch {
             || !get("upgrade")?.eq_ignore_ascii_case(b"websocket")
             || get("sec-websocket-accept")? != self.accept
             || get("sec-websocket-protocol")
+                .map(<[u8]>::trim_ascii)
                 .is_some_and(|name| !self.protocols.contains(&Sha256::digest(name).into()))
         {
             return None;
@@ -891,25 +928,33 @@ enum UpgradeResponse {
 }
 
 impl UpgradeObserver {
-    fn arm(&self, switch: Switch) {
+    pub(super) fn arm(&self, switch: Switch) {
         *self.0.response.lock().expect("upgrade mutex poisoned") =
             UpgradeResponse::Watching(switch);
         self.0.watching.store(true, Ordering::Release);
     }
 
-    pub(super) fn observe(&self, bytes: &[u8]) {
+    pub(super) fn allows_masked(&self) -> bool {
+        matches!(
+            *self.0.response.lock().expect("upgrade mutex poisoned"),
+            UpgradeResponse::Ready(Negotiated::Pmd {
+                client_no_context_takeover: true
+            })
+        )
+    }
+
+    pub(super) fn observe(&self, bytes: &[u8]) -> Option<(usize, Negotiated)> {
         if !self.0.watching.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         let mut response = self.0.response.lock().expect("upgrade mutex poisoned");
         let UpgradeResponse::Watching(switch) = &mut *response else {
-            return;
+            return None;
         };
-        let Some((_, negotiated)) = switch.observe(bytes) else {
-            return;
-        };
+        let (end, negotiated) = switch.observe(bytes)?;
         *response = UpgradeResponse::Ready(negotiated);
         self.0.watching.store(false, Ordering::Release);
+        Some((end, negotiated))
     }
 
     // First client byte after the offer: never stall the stream to wait for

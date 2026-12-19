@@ -6,20 +6,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use xxhash_rust::xxh64::xxh64;
 
-use super::{
-    Anchor, Encoded, MASKED, Stats, compute, next_ws, prefix, read_part, upload, ws_anchor,
-};
-
-fn shared_prefix(previous: &[u8], body: &[u8]) -> usize {
-    let mut keep = 0;
-    for (a, b) in previous.chunks(1024).zip(body.chunks(1024)) {
-        if a != b {
-            return keep + a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        }
-        keep += a.len();
-    }
-    keep
-}
+use super::super::codec::common_prefix;
+use super::{Anchor, Encoded, MASKED, Stats, next_ws, prefix, read_part, upload, ws_anchor};
 
 pub(super) async fn write<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -29,21 +17,19 @@ pub(super) async fn write<W: AsyncWrite + Unpin>(
     body: Bytes,
 ) -> Result<()> {
     let seq = next_ws(previous.as_ref())?;
-    let anchor = previous.take();
     // Even an unrelated frame is the next base. A seed costs just the fixed
     // header; skipping it would prevent reuse on the following turn.
-    let ((body, encoded), _) = compute(false, move || {
-        let keep = anchor.as_ref().map_or(0, |a| shared_prefix(&a.body, &body));
-        let encoded = Encoded {
-            base: anchor.filter(|_| keep != 0).map_or(0, |a| a.seq),
-            keep: keep.try_into()?,
-            len: body.len().try_into()?,
-            sum: xxh64(&body, 0),
-            payload: body.slice(keep..),
-        };
-        Ok((body, encoded))
-    })
-    .await?;
+    let (base, keep) = previous.take().map_or((0, 0), |anchor| {
+        let keep = common_prefix(&anchor.body, &body);
+        (if keep == 0 { 0 } else { anchor.seq }, keep)
+    });
+    let encoded = Encoded {
+        base,
+        keep: keep.try_into()?,
+        len: body.len().try_into()?,
+        sum: xxh64(&body, 0),
+        payload: body.slice(keep..),
+    };
     let header = prefix(MASKED, seq, head, &encoded)?;
     stats.upstream_bytes += (head.len() + body.len()) as u64;
     stats.framed_bytes += (header.len() + head.len() + encoded.payload.len()) as u64;
@@ -96,13 +82,8 @@ pub(super) async fn read<R: AsyncRead + Unpin>(
     let mut body = previous.map_or_else(BytesMut::new, |a| BytesMut::from(a.body));
     body.truncate(keep as usize);
     read_part(reader, &mut body, payload_len).await?;
-    let head = head.clone();
-    let (decoded, _) = compute(false, move || {
-        ensure!(xxh64(&body, 0) == sum, "masked record checksum mismatch");
-        let mut wire = BytesMut::from(&body[..]);
-        upload::mask_pmd(&head, &mut wire)?;
-        Ok((body.freeze(), wire.freeze()))
-    })
-    .await?;
-    Ok(decoded)
+    ensure!(xxh64(&body, 0) == sum, "masked record checksum mismatch");
+    let mut wire = BytesMut::from(&body[..]);
+    upload::mask_pmd(head, &mut wire)?;
+    Ok((body.freeze(), wire.freeze()))
 }

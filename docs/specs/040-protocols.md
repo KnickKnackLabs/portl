@@ -457,12 +457,23 @@ Portl does not terminate TLS, rewrite HTTP, or transcode application data.
 
 #### Upload
 
-The v2 records and upload end marker are unchanged. An additional `M`
-record is allowed only after a validated WebSocket `101` that negotiates
-`permessage-deflate` as the sole extension and includes
-`client_no_context_takeover`. It carries one complete, unfragmented,
-masked text frame with RSV1 set and a canonical payload length of
-16–256 KiB inclusive:
+The v2 record formats, `P` and `H` size limits, and upload end marker
+are unchanged.
+
+For a strictly validated HTTP/1.1 POST with a positive, unambiguous
+`Content-Length`, v3 can stream a body that is oversized, content-encoded,
+non-JSON, or timed out while being read. It sends the complete head alone
+in one `R` record and sends the body in subsequent `R` records, up to the
+declared length. The receiver can track the associated reply and resumes
+parsing requests only at that exact boundary. Other unsupported or
+ambiguous traffic stays raw; Portl does not search for a request boundary
+inside opaque bytes.
+
+An additional `M` record is allowed only after a validated WebSocket
+`101` that negotiates `permessage-deflate` as the sole extension and
+includes `client_no_context_takeover`. It carries one complete,
+unfragmented, masked text frame with RSV1 set and a canonical payload
+length of 16–256 KiB inclusive:
 
 ```text
 'M' (0x4d) | head_len:u16 | seq:u64 | base:u64 | keep:u32 | len:u32
@@ -481,17 +492,18 @@ Sequence numbers start at 1 and advance per `M` on this WebSocket only.
 `base` names the preceding `M` record's sequence and `keep` copies that
 many bytes from the beginning of its unmasked payload. The record
 carries exactly `payload_len = len - keep` literal suffix bytes, which
-can be zero. The decoder validates the record before dispatch and
-reapplies the original mask, without inflating or re-deflating the
+can be zero. The receiver independently checks the `101` negotiation and
+rejects an unconfirmed or invalid `M` before forwarding any of the frame.
+It reapplies the original mask without inflating or re-deflating the
 payload. `M` keeps one anchor separate from HTTP and `W` history.
 
-After a validated upgrade with no extensions or with supported
-`permessage-deflate`, v3 can use `W` for eligible masked text frames with
-RSV1 clear. Intervening raw frames do not update the `M` anchor. Portl
-does not wait for another frame; an incomplete `M` candidate has a
-bounded 8 ms body wait, after which it passes through raw if still
-incomplete. Other extensions, unsupported frames, and opaque traffic
-pass through raw.
+The v3 client requires a validated `101` for `W`, even if no extensions
+were offered. With no extensions or with supported `permessage-deflate`,
+it can use `W` for eligible masked text frames with RSV1 clear.
+Intervening raw frames do not update the `M` anchor. Portl does not wait
+for another frame; an incomplete `M` candidate has a bounded 8 ms body
+wait, after which it passes through raw if still incomplete. Other
+extensions, unsupported frames, and opaque traffic pass through raw.
 
 #### Download
 
@@ -515,6 +527,10 @@ WebSocket deflate bytes are neither inflated nor re-deflated. Once at
 least 32 KiB of logical WebSocket bytes have been assessed, Portl stops
 compressing that socket if framing and compression together cost more
 bytes. Rejected, unconfirmed, or unsupported upgrades and TLS stay raw.
+A `101` with sensitive headers such as `Set-Cookie` or ambiguous
+negotiation headers does not qualify in either direction.
+Repeated unrelated headers such as `Via` or `Vary` do not by themselves
+make an upgrade ineligible.
 
 A rolling zstd context never spans two responses or upgraded sockets.
 Portl processes at most 8 KiB per read and flushes compressed bytes on

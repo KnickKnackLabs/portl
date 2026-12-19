@@ -7,7 +7,7 @@ use tokio::io::duplex;
 use xxhash_rust::xxh64::xxh64;
 
 use super::*;
-use crate::delta::History;
+use crate::delta::{History, response::Kind};
 
 fn exchange() -> Exchange {
     Exchange::new(History::default(), "localhost", 8317, Version::V2)
@@ -155,7 +155,7 @@ async fn masked_references_require_the_exact_previous_sequence_and_extent() -> R
         wire.push(END);
         let mut output = Vec::new();
         assert!(
-            decode(wire.as_slice(), &mut output, &v3(History::default()))
+            decode(wire.as_slice(), &mut output, &pmd_agent(History::default()))
                 .await
                 .is_err()
         );
@@ -171,6 +171,14 @@ const PMD_GET: &[u8] = b"GET /socket HTTP/1.1\r\nHost: localhost\r\nConnection: 
 const PMD_REPLY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
     Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
     Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n\r\n";
+
+fn pmd_agent(history: History) -> Exchange {
+    let agent = v3(history);
+    agent.raw(PMD_GET);
+    agent.observe(PMD_REPLY);
+    assert!(agent.allows_masked());
+    agent
+}
 
 async fn encode_pmd(frames: &[u8], history: History) -> Result<(Vec<u8>, Stats)> {
     let sender = v3(history);
@@ -195,11 +203,57 @@ async fn encode_pmd(frames: &[u8], history: History) -> Result<(Vec<u8>, Stats)>
     Ok((wire, stats))
 }
 
+// Keep one decoder alive across the requests and replies. The final records
+// become readable only after the receiver observes the last reply.
+async fn decode_after(
+    agent: &Exchange,
+    turns: &[(&[u8], &[u8])],
+    tail: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let capacity = turns.iter().map(|(wire, _)| wire.len()).max().unwrap_or(1);
+    let (mut tx, rx) = duplex(capacity);
+    let upload = decode(rx.chain(tail), output, agent);
+    tokio::pin!(upload);
+    for &(wire, reply) in turns {
+        tx.write_all(wire).await?;
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("upload ended before reply: {result:?}"),
+            () = ready(()) => {}
+        }
+        agent.observe(reply);
+    }
+    tx.shutdown().await?;
+    upload.await
+}
+
 async fn check_pmd(wire: &[u8], frames: &[u8], history: History) -> Result<()> {
     let mut output = Vec::new();
-    decode(wire, &mut output, &v3(history)).await?;
+    let (get, records) = wire.split_at(RAW_OVERHEAD + PMD_GET.len());
+    decode_after(&v3(history), &[(get, PMD_REPLY)], records, &mut output).await?;
     assert!(output.starts_with(PMD_GET) && &output[PMD_GET.len()..] == frames);
     Ok(())
+}
+
+#[tokio::test]
+async fn masked_seed_and_reuse_bypass_busy_large_workers() -> Result<()> {
+    let body = vec![0x37; upload::MIN_MASKED];
+    let mut frames = Vec::new();
+    frame(&mut frames, 0xc1, [1; 4], &body)?;
+    frame(&mut frames, 0xc1, [2; 4], &body)?;
+    let _busy = CPU.acquire_many(2).await?;
+    let round_trip = async {
+        let (wire, stats) = encode_pmd(&frames, History::default()).await?;
+        assert_eq!(stats.masked_seeds, 1);
+        assert_eq!(stats.masked_reused_bytes, body.len() as u64);
+        check_pmd(&wire, &frames, History::default()).await
+    };
+    tokio::select! {
+        biased;
+        result = round_trip => result,
+        () = ready(()) => panic!("masked record queued behind large workers"),
+    }
 }
 
 // Stored DEFLATE blocks followed by a sync flush with the four-byte tail
@@ -248,7 +302,7 @@ async fn pmd_seed_cost_and_remasked_suffix_savings_are_socket_local() -> Result<
     // Same connection pool, different TCP stream: neither end inherits a base.
     let mut output = Vec::new();
     assert!(
-        decode(second, &mut output, &v3(agents.clone()))
+        decode(second, &mut output, &pmd_agent(agents.clone()))
             .await
             .is_err()
     );
@@ -305,15 +359,95 @@ fn literal_record() -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
-async fn v2_or_corrupt_masked_record_never_dispatches_even_a_header() -> Result<()> {
+async fn masked_record_requires_confirmed_pmd_without_client_context() -> Result<()> {
     let valid = literal_record()?;
     let mut output = Vec::new();
-    assert!(
-        decode(valid.as_slice(), &mut output, &exchange())
-            .await
-            .is_err()
+    let v2 = exchange();
+    v2.raw(PMD_GET);
+    v2.observe(PMD_REPLY);
+    for agent in [v2, v3(History::default())] {
+        assert!(decode(valid.as_slice(), &mut output, &agent).await.is_err());
+    }
+
+    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+        Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+    // A coalesced byte distinguishes a successful upgrade from a rejected one.
+    let plain = format!("{head}\r\nx");
+    let takeover = format!("{head}Sec-WebSocket-Extensions: permessage-deflate\r\n\r\nx");
+    let unsupported = format!("{head}Sec-WebSocket-Extensions: unknown\r\n\r\nx");
+    for (reply, kind) in [
+        (&[][..], Kind::Raw),
+        (&PMD_REPLY[..PMD_REPLY.len() - 1], Kind::Raw),
+        (plain.as_bytes(), Kind::Ws),
+        (takeover.as_bytes(), Kind::Pmd),
+        (unsupported.as_bytes(), Kind::Raw),
+    ] {
+        let agent = v3(History::default());
+        agent.raw(PMD_GET);
+        assert_eq!(agent.observe(reply).kind, kind);
+        assert!(decode(valid.as_slice(), &mut output, &agent).await.is_err());
+    }
+    assert!(output.is_empty());
+    Ok(())
+}
+
+async fn raw_records(parts: &[&[u8]]) -> Result<Vec<u8>> {
+    let mut wire = Vec::new();
+    let mut stats = Stats::default();
+    for part in parts {
+        write_raw(&mut wire, &mut stats, &[], part).await?;
+    }
+    Ok(wire)
+}
+
+#[tokio::test]
+async fn only_an_upgrade_at_an_exact_streamed_post_boundary_allows_masked() -> Result<()> {
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        PMD_GET.len() + 1
     );
-    let state = v3(History::default());
+    // Even when the response completes early, the remaining body is opaque.
+    let request = raw_records(&[head.as_bytes(), b"x"]).await?;
+    let reply = b"HTTP/1.1 204 No Content\r\n\r\n";
+    let overrun = [PMD_GET, b"!"].concat();
+    let valid = literal_record()?;
+    for (parts, allowed) in [
+        (&[PMD_GET][..], false),
+        (&[PMD_GET, PMD_GET][..], true),
+        (&[overrun.as_slice(), PMD_GET][..], false),
+        (&[PMD_GET, b"opaque", PMD_GET][..], false),
+    ] {
+        let records = raw_records(parts).await?;
+        let mut output = Vec::new();
+        let agent = v3(History::default());
+        let result = decode_after(
+            &agent,
+            &[(&request, reply), (&records, PMD_REPLY)],
+            &valid,
+            &mut output,
+        )
+        .await;
+        let mut expected = [head.as_bytes(), b"x"].concat();
+        for part in parts {
+            expected.extend_from_slice(part);
+        }
+        if allowed {
+            result?;
+            let payload = &valid[COMPRESSED_OVERHEAD + 8..valid.len() - 1];
+            frame(&mut expected, 0xc1, [1, 2, 3, 4], payload)?;
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(output == expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_masked_record_never_dispatches_even_a_header() -> Result<()> {
+    let valid = literal_record()?;
+    let mut output = Vec::new();
+    let state = pmd_agent(History::default());
     let start = COMPRESSED_OVERHEAD;
     for (offset, change, reseal) in [
         (start + 4, 1, false),   // changed mask, stale guard
@@ -349,7 +483,7 @@ async fn v2_or_corrupt_masked_record_never_dispatches_even_a_header() -> Result<
 async fn masked_metadata_rejected_before_reading_the_frame() -> Result<()> {
     let min = u32::try_from(upload::MIN_MASKED)?;
     let max = u32::try_from(upload::MAX_MASKED)?;
-    let state = v3(History::default());
+    let state = pmd_agent(History::default());
     for (head_len, seq, base, keep, len, payload_len) in [
         (6, 1, 0, 0, min, min),
         (14, 1, 0, 0, min, min),

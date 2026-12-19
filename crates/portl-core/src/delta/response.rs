@@ -172,7 +172,7 @@ impl Response {
                     }
                     let next = match phase {
                         Phase::Head { head_only } => {
-                            let head = framing(&self.meta, head_only)?;
+                            let head = framing(&self.meta, head_only, self.classify)?;
                             if self.classify {
                                 self.kind = head.kind();
                                 span.kind = self.kind;
@@ -218,13 +218,16 @@ impl Response {
             // Never tentatively include an extension and try to retract it
             // when the size line finishes in a later read. History still
             // validates the complete line and consumes supported extensions.
-            if matches!(self.phase, Phase::Size)
-                && self.kind != Kind::Raw
+            if self.kind != Kind::Raw
+                && matches!(self.phase, Phase::Size)
                 && !(byte.is_ascii_hexdigit() && self.meta.len() < 16
                     || matches!(byte, b'\r' | b'\n') && !self.meta.is_empty())
             {
+                // Encoded SSE was already reported at the head.
+                if self.kind == Kind::Sse {
+                    reply_disabled("chunk_syntax");
+                }
                 self.end_scope(span, bytes.len());
-                reply_disabled("chunk_syntax");
             }
             *bytes = rest;
             if (self.meta.last() == Some(&b'\r')) != (byte == b'\n') {
@@ -285,7 +288,7 @@ impl Framing {
     }
 }
 
-fn framing(head: &[u8], head_only: bool) -> Option<Framing> {
+fn framing(head: &[u8], head_only: bool, classify: bool) -> Option<Framing> {
     let mut headers = [httparse::EMPTY_HEADER; 128];
     let mut response = httparse::Response::new(&mut headers);
     if response.parse(head).ok()? != httparse::Status::Complete(head.len())
@@ -305,13 +308,9 @@ fn framing(head: &[u8], head_only: bool) -> Option<Framing> {
     let mut body = None;
     let mut trailers = false;
     let mut media = None;
-    let mut ambiguous = false;
     for h in response.headers.iter() {
         let name = h.name;
         let value = h.value;
-        // Don't promote aliases of framing or encoding fields on paths
-        // where a recipient might normalize underscores into hyphens.
-        ambiguous |= name.contains('_');
         if sensitive(name) || name.eq_ignore_ascii_case("content-range") {
             capture = Capture::Discard;
         } else if name.eq_ignore_ascii_case("upgrade") {
@@ -383,7 +382,10 @@ fn framing(head: &[u8], head_only: bool) -> Option<Framing> {
     Some(Framing {
         phase,
         capture,
-        sse: !ambiguous && media.is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream")),
+        sse: classify
+            && media.is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+            // Don't promote aliases on paths that normalize underscores.
+            && !response.headers.iter().any(|h| h.name.contains('_')),
     })
 }
 
@@ -862,6 +864,45 @@ mod tests {
             ";private=value\r\nab\r\n1\r\ny\r\n0\r\n\r\n",
             Kind::Sse,
         );
+    }
+
+    #[test]
+    fn chunk_extensions_only_report_new_scope_exclusions() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        struct Count(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                if event.metadata().target() == "portl_delta" {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        const ENCODING: &str = "Content-Encoding: gzip\r\n";
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Count(Arc::clone(&count)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for (version, encoding, kind, head_events, body_events) in [
+            (Version::V2, "", Kind::Raw, 0, 0),
+            (Version::V2, ENCODING, Kind::Raw, 0, 0),
+            (Version::V3, "", Kind::Sse, 0, 1),
+            (Version::V3, ENCODING, Kind::EncodedSse, 1, 0),
+        ] {
+            let mut response = Response::new().with_version(version);
+            let head = format!("{SSE}{encoding}\r\n");
+            assert!(matches!(response.feed(head.as_bytes()).0, Outcome::Pending));
+            assert_eq!(count.swap(0, Ordering::Relaxed), head_events);
+            let (outcome, span) = response.feed(b"1;id=5\r\nx\r\n0\r\n\r\n");
+            let expected: &[u8] = if encoding.is_empty() { b"x" } else { b"" };
+            assert!(matches!(outcome, Outcome::Complete(reply) if reply == expected));
+            assert_eq!(span, Span::new(kind, 0..1));
+            assert_eq!(count.swap(0, Ordering::Relaxed), body_events);
+        }
     }
 
     #[test]

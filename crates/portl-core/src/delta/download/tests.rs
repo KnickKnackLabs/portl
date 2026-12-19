@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::super::{
-    History, Stats, Version,
+    History, MAX_BODY, Stats, Version,
     history::Exchange,
     record,
     response::{Kind, Span},
@@ -440,6 +440,107 @@ async fn keep_alive_user_switch_starts_a_fresh_epoch_and_preserves_each_upload_h
         Ok::<_, anyhow::Error>(())
     };
     timeout(WATCHDOG, async { tokio::try_join!(bridge, driver) }).await??;
+    Ok(())
+}
+
+async fn streamed_post_exchange(headers: &str, pieces: &[&[u8]], eligible: bool) -> Result<()> {
+    let peers = Endpoints::new();
+    let head = format!("POST /v1/responses HTTP/1.1\r\nHost: example.invalid\r\n{headers}\r\n\r\n");
+    let small = post("reader");
+    let body = event();
+    let reply = [length_head(body.len()).as_bytes(), &body].concat();
+    let (mut caller, input) = duplex(LIMIT);
+    let (mut wire, recv) = duplex(LIMIT);
+    let (mut sink, mut origin) = duplex(LIMIT);
+    let bridge = async {
+        let stats = record::encode(input, &mut wire, &peers.client).await?;
+        wire.shutdown().await?;
+        Ok::<_, anyhow::Error>(stats)
+    };
+    let agent = record::decode(recv, &mut sink, &peers.agent);
+    let driver = async {
+        let mut output = vec![0; LIMIT];
+        caller.write_all(head.as_bytes()).await?;
+        // The origin must receive the head before any body is available,
+        // without waiting for the ordinary JSON buffering deadline.
+        timeout(
+            Duration::from_millis(150),
+            origin.read_exact(&mut output[..head.len()]),
+        )
+        .await??;
+        assert_eq!(&output[..head.len()], head.as_bytes());
+
+        let next = [small.as_slice()];
+        for request in [pieces, &next, &next] {
+            // Make each piece arrive at a fresh read, including any request
+            // lookalike in the body. Keep the same upload codecs throughout.
+            for part in request.iter().flat_map(|piece| piece.chunks(LIMIT)) {
+                caller.write_all(part).await?;
+                origin.read_exact(&mut output[..part.len()]).await?;
+                assert!(&output[..part.len()] == part);
+            }
+            let mut response = Vec::new();
+            encode(reply.as_slice(), &mut response, &peers.agent).await?;
+            let report = verify_download(&response, &reply, &[11, 31], &peers.client).await?;
+            if eligible {
+                assert_eq!(report.compressed, body.len() as u64);
+            } else {
+                assert!(packets(&response).iter().all(|p| p.form == Form::Raw));
+            }
+        }
+        caller.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (stats, (), ()) =
+        timeout(WATCHDOG, async { tokio::try_join!(bridge, agent, driver) }).await??;
+    let first = head.len() + pieces.iter().map(|piece| piece.len()).sum::<usize>();
+    assert_eq!(stats.upstream_bytes, (first + 2 * small.len()) as u64);
+    assert_eq!(
+        stats.raw_bytes,
+        if eligible {
+            first as u64
+        } else {
+            stats.upstream_bytes
+        }
+    );
+    // Only the first *small* request can publish a base for the second.
+    assert_eq!(stats.independent, u64::from(eligible));
+    assert_eq!(stats.deltas, u64::from(eligible));
+    Ok(())
+}
+
+#[tokio::test]
+async fn streamed_posts_preserve_sse_and_resume_upload_history_at_content_length() -> Result<()> {
+    let large = vec![b'x'; MAX_BODY];
+    let encoded = zstd::encode_all(b"{\"input\":\"example\"}".as_slice(), 1)?;
+    let fake =
+        b"POST /fake HTTP/1.1\r\nHost: example.invalid\r\nContent-Type: application/json\r\n\
+                 Content-Length: 2\r\n\r\n";
+    for (headers, pieces) in [
+        ("application/json", &[b"\"".as_slice(), &large, b"\""][..]),
+        (
+            "application/json\r\nContent-Encoding: zstd",
+            &[encoded.as_slice()][..],
+        ),
+        ("application/octet-stream", &[fake.as_slice(), b"{}"][..]),
+    ] {
+        let len = pieces.iter().map(|piece| piece.len()).sum::<usize>();
+        let headers = format!("Content-Type: {headers}\r\nContent-Length: {len}");
+        streamed_post_exchange(&headers, pieces, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_post_framing_never_resynchronizes_sse_or_upload_history() -> Result<()> {
+    for (framing, body) in [
+        ("Content-Length: 02", b"{}".as_slice()),
+        ("Content-Length: 2\r\nContent-Length: 2", b"{}"),
+        ("Transfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n"),
+    ] {
+        let headers = format!("Content-Type: application/json\r\n{framing}");
+        streamed_post_exchange(&headers, &[body], false).await?;
+    }
     Ok(())
 }
 

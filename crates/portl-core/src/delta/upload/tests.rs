@@ -5,7 +5,8 @@ use tokio::time::timeout;
 
 use super::{
     MAX_BODY, MAX_HEAD, MAX_MASKED, MIN_MASKED, Negotiated, RAW_CHUNK, UpgradeObserver, Upload,
-    UploadReader, Version, mask, mask_pmd, upgrade_request, valid_http, valid_plain_http,
+    UploadReader, Version, mask, mask_pmd, streamed_post_len, upgrade_request, valid_http,
+    valid_plain_http,
 };
 
 const UPGRADE: &[u8] = b"GET /v1/responses HTTP/1.1\r\nHost: example.org\r\n\
@@ -59,10 +60,12 @@ async fn json_sse_request_survives_every_split_and_keep_alive() {
             assert_eq!(head, wire[..wire.len() - body.len()]);
             assert_eq!(bytes, body.as_bytes());
             assert!(valid_http(&head, bytes.len()));
+            assert_eq!(streamed_post_len(&head), Some(bytes.len() as u64));
             assert!(valid_plain_http(&head, bytes.len()));
             assert!(!valid_plain_http(&head, 0));
             assert!(!valid_http(&head, bytes.len() + 1));
             assert!(!valid_http(wire, bytes.len()));
+            assert_eq!(streamed_post_len(wire), None);
         }
         assert!(reader.next().await.unwrap().is_none());
     }
@@ -91,6 +94,7 @@ async fn bodiless_request_then_post_keeps_exact_boundaries_at_every_split() {
             assert!(valid_plain_http(&head, 0));
             assert!(!valid_plain_http(&head, 1));
             assert!(!valid_http(&head, 0));
+            assert_eq!(streamed_post_len(&head), None);
             let Some(Upload::Http { head, body, .. }) = reader.next().await.unwrap() else {
                 panic!("compression disabled after bodiless request at split {split}");
             };
@@ -176,6 +180,121 @@ async fn ambiguous_or_ineligible_http_stays_byte_exact() {
     }
     let tls = b"\x16\x03\x01\x00\x02\xff\x00";
     assert_eq!(raw_bytes(&mut UploadReader::new(&tls[..])).await, tls);
+}
+
+#[test]
+fn streamed_posts_require_one_complete_unambiguous_length() {
+    let head = "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\n\r\n";
+    for length in [
+        "",
+        "0",
+        "02",
+        "+2",
+        "-1",
+        "2, 2",
+        "2 0",
+        "18446744073709551616",
+    ] {
+        assert_eq!(
+            streamed_post_len(head.replace('2', length).as_bytes()),
+            None
+        );
+    }
+    for field in [
+        "content-length: 2",
+        "Content_Length: 2",
+        "Transfer-Encoding: chunked",
+        "Transfer_Encoding: chunked",
+        "TE: trailers",
+        "Trailer: checksum",
+        "Expect: 100-continue",
+        "Connection: content-length",
+        "Upgrade: websocket",
+        "Content-Encoding: gzip,",
+        "Content-Encoding: gzip; invalid",
+        "Host: other.example",
+        " folded: value",
+    ] {
+        assert_eq!(streamed_post_len(&with_field(head.as_bytes(), field)), None);
+    }
+    for invalid in [
+        head.replace("POST", "GET"),
+        head.replace("HTTP/1.1", "HTTP/1.0"),
+        head.replace("\r\nHost", "\nHost"),
+        head.replace("example.org", &"a".repeat(MAX_HEAD)),
+        head.repeat(2),
+        format!("{head}x"),
+    ] {
+        assert_eq!(streamed_post_len(invalid.as_bytes()), None);
+    }
+}
+
+#[tokio::test]
+async fn opaque_v3_posts_resume_only_at_the_exact_boundary_at_every_split() {
+    let body = post("/inside", "example.org", "", "{}");
+    let next = post("/after", "example.org", "", "[]");
+    for fields in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: application/json\r\nContent-Encoding: br, gzip\r\n",
+    ] {
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: {}\r\n{fields}\r\n",
+            body.len()
+        );
+        let head = head.as_bytes();
+        assert_eq!(streamed_post_len(head), Some(body.len() as u64));
+        assert!(!valid_plain_http(head, body.len()));
+        let first = [head, body.as_bytes()].concat();
+        for split in 0..=first.len() {
+            let (a, b) = first.split_at(split);
+            let mut reader =
+                UploadReader::new(a.chain(b).chain(next.as_bytes())).with_version(Version::V3);
+            let Some(Upload::Raw(raw)) = reader.next().await.unwrap() else {
+                panic!("expected a separate raw POST head");
+            };
+            assert_eq!(raw, head);
+            expect_raw(&mut reader, body.as_bytes()).await;
+            let Some(Upload::Http { head, body, .. }) = reader.next().await.unwrap() else {
+                panic!("lost the request following an opaque body at split {split}");
+            };
+            assert_eq!([&head[..], &body[..]].concat(), next.as_bytes());
+            assert!(reader.next().await.unwrap().is_none());
+        }
+        let wire = [first.as_slice(), next.as_bytes()].concat();
+        let mut legacy = UploadReader::new(first.as_slice().chain(next.as_bytes()));
+        assert_eq!(raw_bytes(&mut legacy).await, wire);
+        // The next request was already prefetched: no resynchronization.
+        let mut pipelined = UploadReader::new(wire.as_slice()).with_version(Version::V3);
+        assert_eq!(raw_bytes(&mut pipelined).await, wire);
+    }
+}
+
+#[tokio::test]
+async fn oversized_posts_release_the_head_immediately_and_clip_at_eof() {
+    for len in [MAX_BODY as u64 + 1, u64::MAX] {
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: application/json\r\n\
+             Content-Length: {len}\r\n\r\n"
+        );
+        assert_eq!(streamed_post_len(head.as_bytes()), Some(len));
+        assert!(!valid_http(head.as_bytes(), MAX_BODY + 1));
+        let (mut writer, socket) = duplex(512);
+        writer.write_all(head.as_bytes()).await.unwrap();
+        let mut reader = UploadReader::new(socket).with_version(Version::V3);
+        let Some(Upload::Raw(raw)) = timeout(Duration::from_millis(100), reader.next())
+            .await
+            .expect("waited for an opaque body")
+            .unwrap()
+        else {
+            panic!("oversized POST was not streamed");
+        };
+        assert_eq!(raw, head.as_bytes());
+        assert!(reader.body.capacity() <= RAW_CHUNK);
+        writer.write_all(UPGRADE).await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(raw_bytes(&mut reader).await, UPGRADE);
+    }
 }
 
 #[tokio::test]
@@ -414,14 +533,14 @@ async fn cleanly_declined_extension_allows_text_after_every_response_split() {
         let observer = UpgradeObserver::default();
         let mut reader =
             UploadReader::new(offer.as_slice().chain(HELLO)).with_upgrade(observer.clone());
-        observer.observe(SWITCHING);
+        assert_eq!(observer.observe(SWITCHING), None);
         let Some(Upload::Raw(head)) = reader.next().await.unwrap() else {
             panic!("upgrade was not forwarded raw");
         };
         assert_eq!(head, offer);
         let (a, b) = SWITCHING.split_at(split);
-        observer.observe(a);
-        observer.observe(&[b, b"\x81\x00"].concat());
+        let _ = observer.observe(a);
+        let _ = observer.observe(&[b, b"\x81\x00"].concat());
         let Some(Upload::Ws { head, body }) = reader.next().await.unwrap() else {
             panic!("declined extension not recognized at split {split}");
         };
@@ -459,12 +578,12 @@ async fn unknown_rejected_or_accepted_extension_stays_raw() {
         let mut reader = UploadReader::new(offer.as_slice().chain(HELLO).chain(HELLO))
             .with_upgrade(observer.clone());
         assert!(matches!(reader.next().await.unwrap(), Some(Upload::Raw(_))));
-        observer.observe(reply.as_bytes());
+        let _ = observer.observe(reply.as_bytes());
         let Some(Upload::Raw(bytes)) = reader.next().await.unwrap() else {
             panic!("unconfirmed upgrade was transformed");
         };
         assert_eq!(bytes, HELLO);
-        observer.observe(SWITCHING);
+        assert_eq!(observer.observe(SWITCHING), None);
         assert_eq!(raw_bytes(&mut reader).await, HELLO);
     }
 }
@@ -522,7 +641,7 @@ async fn upgraded<'a, R: AsyncRead + Unpin>(
         panic!("expected an untouched upgrade request");
     };
     assert_eq!(head, request);
-    observer.observe(reply);
+    let _ = observer.observe(reply);
     reader
 }
 
@@ -552,6 +671,27 @@ async fn expect_masked<R: AsyncRead + Unpin>(reader: &mut UploadReader<R>, paylo
     assert_eq!(body, payload);
 }
 
+#[tokio::test]
+async fn repeated_proxy_metadata_is_accepted_only_on_v3() {
+    let request = offer();
+    let reply = with_field(
+        SWITCHING,
+        "Via: 1.1 first\r\nvIa: 1.1 second\r\nVary: Origin\r\nVary: Accept",
+    );
+    let mut reader = upgraded(&request, &reply, HELLO).await;
+    expect_hello(&mut reader).await;
+
+    let observer = UpgradeObserver::default();
+    let mut legacy =
+        UploadReader::new(request.as_slice().chain(HELLO)).with_upgrade(observer.clone());
+    expect_raw(&mut legacy, &request).await;
+    assert_eq!(
+        observer.observe(&reply),
+        Some((reply.len(), Negotiated::Unsupported))
+    );
+    assert_eq!(raw_bytes(&mut legacy).await, HELLO);
+}
+
 #[test]
 fn selected_pmd_and_subprotocol_match_one_offer_at_every_head_split() {
     let request = with_field(
@@ -568,13 +708,15 @@ fn selected_pmd_and_subprotocol_match_one_offer_at_every_head_split() {
             "permessage-deflate; client_max_window_bits=\"15\"; server_max_window_bits=12; \
              server_no_context_takeover; client_no_context_takeover",
         ),
-        "Sec-WebSocket-Protocol: realtime",
+        "Sec-WebSocket-Protocol: \t realtime \t",
     );
     for split in 0..reply.len() {
-        let mut switch = upgrade_request(&request).unwrap();
-        assert_eq!(switch.observe(&reply[..split]), None);
+        let observer = UpgradeObserver::default();
+        observer.arm(upgrade_request(&request).unwrap());
+        assert_eq!(observer.observe(&reply[..split]), None);
+        assert!(!observer.allows_masked());
         assert_eq!(
-            switch.observe(&[&reply[split..], b"\xc1\x02ab"].concat()),
+            observer.observe(&[&reply[split..], b"\xc1\x02ab"].concat()),
             Some((
                 reply.len() - split,
                 Negotiated::Pmd {
@@ -582,6 +724,9 @@ fn selected_pmd_and_subprotocol_match_one_offer_at_every_head_split() {
                 }
             ))
         );
+        assert!(observer.allows_masked());
+        assert_eq!(observer.observe(SWITCHING), None);
+        assert!(observer.allows_masked());
     }
     let request = with_extension(UPGRADE, "unrecognized");
     assert_eq!(
@@ -619,6 +764,14 @@ async fn wrong_accept_unknown_extensions_and_sensitive_or_ambiguous_switches_sta
             SWITCHING,
             "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
         ),
+        with_field(SWITCHING, "cOnNeCtIoN: Upgrade"),
+        with_field(SWITCHING, "UPGRADE: websocket"),
+        with_field(
+            SWITCHING,
+            "Sec-WebSocket-Other: a\r\nsec-websocket-other: b",
+        ),
+        with_extension(&with_extension(SWITCHING, NO_CONTEXT), NO_CONTEXT),
+        with_field(SWITCHING, "Sec_WebSocket_Protocol: chat"),
         with_field(SWITCHING, "Content-Length: 0"),
         with_field(SWITCHING, "Set-Cookie: name=value"),
         with_field(SWITCHING, "X-Session-Id: test"),
@@ -709,7 +862,7 @@ async fn only_a_confirmed_v3_no_context_reply_can_promote_compressed_frames() {
     let mut reader =
         UploadReader::new(request.as_slice().chain(wire.as_slice())).with_upgrade(observer.clone());
     expect_raw(&mut reader, &request).await;
-    observer.observe(&with_extension(SWITCHING, NO_CONTEXT));
+    let _ = observer.observe(&with_extension(SWITCHING, NO_CONTEXT));
     assert_eq!(raw_bytes(&mut reader).await, wire);
 }
 
