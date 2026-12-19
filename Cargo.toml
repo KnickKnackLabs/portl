@@ -52,13 +52,13 @@ hyper-util   = { version = "0.1.20", default-features = false, features = ["clie
 percent-encoding = "2"
 
 # crypto
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 sha1          = "0.11"
 sha2          = "0.10"
 
 # wormhole-compatible shortcode rendezvous
 tokio-websockets = { version = "0.13.2", features = ["client", "getrandom", "ring", "rustls-webpki-roots"] }
-spake2           = "0.4"
+spake2           = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 crypto_secretbox = "0.1.1"
 hkdf             = "0.12"
 
@@ -69,7 +69,7 @@ postcard         = { version = "1", features = ["use-std"] }
 bincode          = { version = "2", features = ["serde"] }
 base32           = "0.5"
 base64           = "0.22"
-serde_json       = "1"
+serde_json       = "1.0.157"
 toml             = "0.8"
 
 # CLI
@@ -105,16 +105,14 @@ tempfile   = "3"
 n0-future  = "0.3"
 
 # identity + age
-age         = { version = "0.11", default-features = false, features = ["armor"] }
+age         = { version = "0.13", default-features = false, features = ["armor"] }
 directories = "5"
 fd-lock     = "4"
 hex         = "0.4"
 qrcode      = "0.14"
 zeroize     = { version = "1", features = ["derive"] }
 rand        = "0.8"
-rand_core   = "0.6"
-rand_core_010 = { package = "rand_core", version = "0.10" }
-getrandom_03 = { package = "getrandom", version = "0.3" }
+getrandom   = { version = "0.4", features = ["sys_rng"] }
 uuid        = { version = "1", features = ["v4"] }
 humantime   = "2"
 nix         = { version = "0.30", features = ["fs", "poll", "process", "resource", "signal", "term", "user"] }

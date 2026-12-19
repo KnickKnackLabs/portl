@@ -26,6 +26,9 @@ All notable changes land here. This project follows
 
 - Upgrade the iroh transport stack to 1.7 and refresh the patched network
   monitors.
+- Update the JSON, signing, and encrypted backup libraries. Short-code
+  pairing now uses `spake2` 0.5.0-pre.0. Existing identities, encrypted
+  exports, and short codes retain their formats.
 
 ## 0.16.1 — 2026-11-21
 
