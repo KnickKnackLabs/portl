@@ -1,5 +1,7 @@
 use std::io;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -18,9 +20,20 @@ const RAW_CHUNK: usize = 64 * 1024;
 // Absolute budgets, not idle timers: a slow trickle must not hold up a TCP peer.
 const PREFIX_WAIT: Duration = Duration::from_millis(100);
 const BODY_WAIT: Duration = Duration::from_millis(250);
+const HTTP_PREFIXES: &[&[u8]] = &[
+    b"POST /",
+    b"GET /",
+    b"HEAD /",
+    b"OPTIONS /",
+    b"OPTIONS * ",
+    b"DELETE /",
+];
 
 pub(super) enum Upload {
     Raw(Bytes),
+    PlainHttp {
+        head: Bytes,
+    },
     Http {
         head: Bytes,
         body: Bytes,
@@ -44,7 +57,8 @@ pub(super) struct UploadReader<R> {
     mode: Mode,
     pending: BytesMut,
     body: BytesMut,
-    // Stream unsupported WS frames without buffering their declared payloads.
+    upgrade: Option<UpgradeObserver>,
+    // Stream unsupported frames and timed-out bodies only to their known end.
     raw_left: u64,
 }
 
@@ -55,42 +69,73 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             mode: Mode::Http,
             pending: BytesMut::new(),
             body: BytesMut::new(),
+            upgrade: None,
             raw_left: 0,
         }
     }
 
+    pub(super) fn with_upgrade(mut self, upgrade: UpgradeObserver) -> Self {
+        self.upgrade = Some(upgrade);
+        self
+    }
+
     pub(super) async fn next(&mut self) -> Result<Option<Upload>> {
+        if self.raw_left != 0 && !self.body.is_empty() {
+            // Release the original allocation even if only a few bytes were
+            // received before timeout and the peer now stalls indefinitely.
+            let chunk = if self.body.len() > RAW_CHUNK {
+                self.body.split_to(RAW_CHUNK)
+            } else {
+                mem::take(&mut self.body)
+            };
+            self.raw_left -= chunk.len() as u64;
+            return Ok(Some(Upload::Raw(chunk.freeze())));
+        }
         let raw = self.raw_left != 0 || matches!(self.mode, Mode::Raw);
-        // Wait indefinitely only when there is nothing to forward yet.
-        if self.pending.is_empty()
-            && !self
-                .read_more(if raw { RAW_CHUNK } else { PREFETCH })
-                .await?
-        {
+        let limit = if self.raw_left != 0 {
+            usize::try_from(self.raw_left)
+                .unwrap_or(usize::MAX)
+                .min(RAW_CHUNK)
+        } else if raw {
+            RAW_CHUNK
+        } else {
+            PREFETCH
+        };
+        // Don't prefetch the next request while draining a known-length body.
+        if self.pending.is_empty() && !self.read_more(limit).await? {
             return Ok(None);
         }
         if raw {
             return Ok(Some(self.raw()));
         }
-        let Some(n) = timeout(PREFIX_WAIT, self.header_len())
-            .await
-            .unwrap_or(Ok(None))?
-        else {
-            return Ok(Some(self.passthrough()));
+        if matches!(self.mode, Mode::Ws { .. })
+            && let Some(observer) = self.upgrade.take()
+            && let Err(reason) = observer.finish()
+        {
+            return Ok(Some(self.passthrough(reason)));
+        }
+        let n = match timeout(PREFIX_WAIT, self.header_len()).await {
+            Ok(Ok(Some(n))) => n,
+            Ok(Ok(None)) => return Ok(Some(self.passthrough("unknown_prefix"))),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Ok(Some(self.passthrough("prefix_timeout"))),
         };
         let (len, scope) = match self.mode {
             Mode::Http => match classify(&self.pending[..n], true) {
-                Some(Http::Upgrade) => {
-                    self.mode = Mode::Ws { fragmented: false };
-                    return Ok(Some(Upload::Raw(self.pending.split_to(n).freeze())));
+                Some(Http::Upgrade { offered }) => return Ok(Some(self.upgrade_head(n, offered))),
+                Some(Http::Plain) if self.pending.len() == n => {
+                    return Ok(Some(Upload::PlainHttp {
+                        head: mem::take(&mut self.pending).freeze(),
+                    }));
                 }
                 // Bytes beyond this request could belong to a pipeline. Don't guess.
                 Some(Http::Post { len, scope }) if self.pending.len() <= n + len => (len, scope),
-                _ => return Ok(Some(self.passthrough())),
+                Some(_) => return Ok(Some(self.passthrough("http_surplus"))),
+                None => return Ok(Some(self.passthrough("unsupported_http"))),
             },
             Mode::Ws { fragmented } => {
                 let Some(len) = frame_len(&self.pending[..n]) else {
-                    return Ok(Some(self.passthrough()));
+                    return Ok(Some(self.passthrough("invalid_ws_length")));
                 };
                 let first = self.pending[0];
                 if first != 0x81
@@ -105,7 +150,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
                         || (opcode >= 8 && (!fin || len > 125))
                         || (opcode < 8 && (opcode == 0) != fragmented)
                     {
-                        return Ok(Some(self.passthrough()));
+                        return Ok(Some(self.passthrough("invalid_ws_frame")));
                     }
                     if opcode < 8 {
                         self.mode = Mode::Ws { fragmented: !fin };
@@ -117,15 +162,43 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             }
             Mode::Raw => unreachable!(),
         };
+        self.message(n, len, scope).await
+    }
+
+    fn upgrade_head(&mut self, n: usize, offered: bool) -> Upload {
+        if offered {
+            let Some(observer) = &self.upgrade else {
+                return self.passthrough("ws_unobserved");
+            };
+            if self.pending.len() != n {
+                return self.passthrough("ws_early_data");
+            }
+            observer.arm();
+        } else {
+            self.upgrade = None;
+        }
+        self.mode = Mode::Ws { fragmented: false };
+        Upload::Raw(self.pending.split_to(n).freeze())
+    }
+
+    async fn message(
+        &mut self,
+        n: usize,
+        len: usize,
+        scope: Option<[u8; 32]>,
+    ) -> Result<Option<Upload>> {
         self.read_body(n, len).await?;
         let head = self.pending.split_to(n).freeze();
-        let mut body = mem::take(&mut self.body);
-        if body.len() < len {
+        if self.body.len() < len {
             // Timeout or EOF. The body includes every byte prefetched after head.
-            self.pending = body;
-            self.mode = Mode::Raw;
+            self.pending = BytesMut::new();
+            self.raw_left = len as u64;
+            if self.body.is_empty() {
+                self.body = BytesMut::new();
+            }
             return Ok(Some(Upload::Raw(head)));
         }
+        let mut body = mem::take(&mut self.body);
         Ok(Some(if matches!(self.mode, Mode::Http) {
             // No pipeline was prefetched. Release the header allocation, even
             // if this reader now waits indefinitely for the next request.
@@ -162,7 +235,7 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
             let buf = &self.pending;
             match self.mode {
                 Mode::Http => {
-                    if ![b"POST /".as_slice(), b"GET /"]
+                    if !HTTP_PREFIXES
                         .iter()
                         .any(|p| buf.starts_with(p) || p.starts_with(buf))
                     {
@@ -218,7 +291,8 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
         Ok(())
     }
 
-    fn passthrough(&mut self) -> Upload {
+    fn passthrough(&mut self, reason: &'static str) -> Upload {
+        tracing::info!(target: "portl_delta", event = "portl.delta.raw", reason);
         self.mode = Mode::Raw;
         self.raw()
     }
@@ -234,7 +308,8 @@ impl<R: AsyncRead + Unpin> UploadReader<R> {
 }
 
 enum Http {
-    Upgrade,
+    Plain,
+    Upgrade { offered: bool },
     Post { len: usize, scope: Option<[u8; 32]> },
 }
 
@@ -242,20 +317,66 @@ pub(super) fn valid_http(head: &[u8], len: usize) -> bool {
     matches!(classify(head, false), Some(Http::Post { len: n, .. }) if n == len)
 }
 
+pub(super) fn valid_plain_http(head: &[u8], len: usize) -> bool {
+    if len == 0 {
+        matches!(classify(head, false), Some(Http::Plain))
+    } else {
+        valid_http(head, len)
+    }
+}
+
 fn named(name: &str, choices: &[&str]) -> bool {
     choices.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
-fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
+fn complete_head(head: &[u8]) -> bool {
     // httparse also accepts leading blank lines and bare LF. Neither is safe
     // when a downstream parser could disagree on the message boundary.
-    if head.len() > MAX_HEAD
-        || !(head.starts_with(b"POST /") || head.starts_with(b"GET /"))
-        || !head.ends_with(b"\r\n\r\n")
-        || head
+    head.len() <= MAX_HEAD
+        && head.ends_with(b"\r\n\r\n")
+        && head
             .split_inclusive(|&b| b == b'\n')
-            .any(|line| !line.ends_with(b"\r\n"))
-    {
+            .all(|line| line.ends_with(b"\r\n"))
+}
+
+fn unique_headers(headers: &mut [Header<'_>]) -> bool {
+    // Sort the parser's references, never the wire bytes. This also establishes
+    // a canonical order for the scope without allocating a second header list.
+    headers.sort_unstable_by(|a, b| {
+        a.name
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(b.name.bytes().map(|b| b.to_ascii_lowercase()))
+    });
+    headers
+        .windows(2)
+        .all(|pair| !pair[0].name.eq_ignore_ascii_case(pair[1].name))
+}
+
+fn header<'a>(headers: &[Header<'a>], name: &str) -> Option<&'a [u8]> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value)
+}
+
+fn upgrade_connection(connection: &[u8]) -> bool {
+    let mut upgrade = false;
+    let mut keep_alive = false;
+    for token in connection.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+        if !upgrade && token.eq_ignore_ascii_case(b"upgrade") {
+            upgrade = true;
+        } else if !keep_alive && token.eq_ignore_ascii_case(b"keep-alive") {
+            keep_alive = true;
+        } else {
+            return false;
+        }
+    }
+    upgrade
+}
+
+fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
+    if !HTTP_PREFIXES.iter().any(|p| head.starts_with(p)) || !complete_head(head) {
         return None;
     }
     let mut slots = [httparse::EMPTY_HEADER; 96];
@@ -267,33 +388,18 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
     if path.contains(['#', '\\']) {
         return None;
     }
-    let headers = &*req.headers;
-    for (i, h) in headers.iter().enumerate() {
-        // Reject aliases some servers normalize to '-' as well as duplicates.
-        if (h.name.contains('_') && !h.name.eq_ignore_ascii_case("session_id"))
-            || named(
-                h.name,
-                &[
-                    "expect",
-                    "transfer-encoding",
-                    "te",
-                    "trailer",
-                    "sec-websocket-extensions",
-                ],
-            )
-            || headers[..i]
-                .iter()
-                .any(|prev| h.name.eq_ignore_ascii_case(prev.name))
-        {
-            return None;
-        }
+    let headers = req.headers;
+    // Only known identity fields may contain '_': never normalize aliases of
+    // framing, encoding or upgrade fields into a different interpretation.
+    if !unique_headers(headers)
+        || headers.iter().any(|h| {
+            (h.name.contains('_') && !named(h.name, &["session_id", "conversation_id"]))
+                || named(h.name, &["expect", "transfer-encoding", "te", "trailer"])
+        })
+    {
+        return None;
     }
-    let get = |name: &str| {
-        headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-            .map(|h| h.value)
-    };
+    let get = |name: &str| header(headers, name);
     let host = get("host")?;
     if host.is_empty()
         || host.contains(&b'@')
@@ -305,31 +411,37 @@ fn classify(head: &[u8], with_scope: bool) -> Option<Http> {
     }
     let length = get("content-length");
     let connection = get("connection");
-    if req.method == Some("GET") {
-        let mut upgrade = false;
-        for token in connection?.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
-            if token.eq_ignore_ascii_case(b"upgrade") {
-                upgrade = true;
-            } else if !token.eq_ignore_ascii_case(b"keep-alive") {
-                return None;
-            }
-        }
-        return (upgrade
+    let extensions = get("sec-websocket-extensions");
+    if let Some(upgrade) = get("upgrade") {
+        return (req.method == Some("GET")
+            && upgrade_connection(connection?)
             && length.is_none_or(|v| v == b"0")
-            && get("upgrade")?.eq_ignore_ascii_case(b"websocket")
+            && upgrade.eq_ignore_ascii_case(b"websocket")
+            && extensions.is_none_or(|v| !v.is_empty())
             && get("sec-websocket-version")? == b"13"
             && BASE64_STANDARD
                 .decode_slice(get("sec-websocket-key")?, &mut [0; 18])
                 .ok()?
                 == 16)
-            .then_some(Http::Upgrade);
+            .then_some(Http::Upgrade {
+                offered: extensions.is_some(),
+            });
     }
-    let length = length?;
-    if get("upgrade").is_some()
+    if extensions.is_some()
         || connection.is_some_and(|v| {
             !v.eq_ignore_ascii_case(b"close") && !v.eq_ignore_ascii_case(b"keep-alive")
         })
-        || !json_type(get("content-type")?)
+    {
+        return None;
+    }
+    if req.method != Some("POST") {
+        return length.is_none_or(|v| v == b"0").then_some(Http::Plain);
+    }
+    let length = length?;
+    if length == b"0" {
+        return Some(Http::Plain);
+    }
+    if !json_type(get("content-type")?)
         || length.starts_with(b"0")
         || !length.iter().all(u8::is_ascii_digit)
     {
@@ -403,30 +515,136 @@ fn request_scope(path: &str, headers: &[Header<'_>]) -> Option<[u8; 32]> {
         return None;
     }
     // Include Host, every credential, tenant, cookie and unknown identity field.
-    // Only omit framing and per-request tracing fields. No header bytes escape.
+    // Only omit validated framing, tracing and per-turn transport metadata.
     let mut digest = Sha256::new();
-    let mut field = |value: &[u8]| {
+    let mut field = |value: &[u8], lowercase: bool| {
         digest.update(value.len().to_be_bytes());
-        digest.update(value);
+        if lowercase {
+            let mut buf = [0; 128];
+            for chunk in value.chunks(buf.len()) {
+                let part = &mut buf[..chunk.len()];
+                part.copy_from_slice(chunk);
+                part.make_ascii_lowercase();
+                digest.update(part);
+            }
+        } else {
+            digest.update(value);
+        }
     };
-    field(b"POST");
-    field(path.as_bytes());
+    field(b"POST", false);
+    field(path.as_bytes(), false);
     for h in headers {
         if !named(
             h.name,
             &[
                 "content-length",
+                "connection",
+                "date",
+                "idempotency-key",
+                "x-idempotency-key",
+                "x-stainless-retry-count",
+                "x-codex-turn-state",
+                "x-codex-turn-metadata",
                 "traceparent",
                 "tracestate",
                 "x-request-id",
                 "x-client-request-id",
             ],
         ) {
-            field(h.name.as_bytes());
-            field(h.value);
+            field(h.name.as_bytes(), true);
+            field(h.value, false);
         }
     }
     Some(digest.finalize().into())
+}
+
+// The reply path is also called for disabled HTTP history. Stay inert outside
+// the one bounded response head following an extension offer.
+#[derive(Clone, Default)]
+pub(super) struct UpgradeObserver(Arc<UpgradeState>);
+
+#[derive(Default)]
+struct UpgradeState {
+    watching: AtomicBool,
+    response: Mutex<UpgradeResponse>,
+}
+
+#[derive(Default)]
+struct UpgradeResponse {
+    head: BytesMut,
+    decision: Option<Result<(), &'static str>>,
+}
+
+impl UpgradeObserver {
+    fn arm(&self) {
+        self.0.watching.store(true, Ordering::Release);
+    }
+
+    pub(super) fn observe(&self, bytes: &[u8]) {
+        if !self.0.watching.load(Ordering::Acquire) {
+            return;
+        }
+        let mut response = self.0.response.lock().expect("upgrade mutex poisoned");
+        if !self.0.watching.load(Ordering::Acquire) {
+            return;
+        }
+        let head = &mut response.head;
+        let start = head.len().saturating_sub(3);
+        head.extend_from_slice(&bytes[..bytes.len().min(MAX_HEAD - head.len())]);
+        let decision = if let Some(end) = head[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            extension_declined(&head[..start + end + 4])
+        } else if head.len() == MAX_HEAD {
+            Err("ws_invalid_response")
+        } else {
+            return;
+        };
+        response.head = BytesMut::new();
+        response.decision = Some(decision);
+        self.0.watching.store(false, Ordering::Release);
+    }
+
+    // First client byte after the offer: never stall the stream to wait for
+    // confirmation or try to find another frame boundary after early data.
+    fn finish(&self) -> Result<(), &'static str> {
+        let mut response = self.0.response.lock().expect("upgrade mutex poisoned");
+        self.0.watching.store(false, Ordering::Release);
+        mem::take(&mut *response)
+            .decision
+            .unwrap_or(Err("ws_unconfirmed"))
+    }
+}
+
+fn extension_declined(head: &[u8]) -> Result<(), &'static str> {
+    let mut slots = [httparse::EMPTY_HEADER; 96];
+    let mut reply = httparse::Response::new(&mut slots);
+    if !head.starts_with(b"HTTP/1.1 101 ")
+        || !complete_head(head)
+        || reply.parse(head) != Ok(Status::Complete(head.len()))
+        || reply.version != Some(1)
+        || reply.code != Some(101)
+        || !unique_headers(reply.headers)
+        || reply.headers.iter().any(|h| {
+            h.name.contains('_')
+                || named(
+                    h.name,
+                    &["transfer-encoding", "content-length", "te", "trailer"],
+                )
+        })
+    {
+        return Err("ws_invalid_response");
+    }
+    let get = |name: &str| header(reply.headers, name);
+    if get("sec-websocket-extensions").is_some() {
+        return Err("ws_extension");
+    }
+    if !get("connection").is_some_and(upgrade_connection)
+        || !get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
+        || !get("sec-websocket-accept")
+            .is_some_and(|v| BASE64_STANDARD.decode_slice(v, &mut [0; 21]) == Ok(20))
+    {
+        return Err("ws_invalid_response");
+    }
+    Ok(())
 }
 
 fn frame_head_len(second: u8) -> usize {

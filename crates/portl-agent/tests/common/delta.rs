@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -6,7 +7,7 @@ use iroh::endpoint::Connection;
 use portl_core::delta::{self, History, Stats};
 use portl_core::endpoint::Endpoint;
 use portl_core::id::Identity;
-use portl_core::net::tcp_client::open_delta_tcp;
+use portl_core::net::tcp_client::{DeltaMode, open_delta_tcp};
 use portl_core::net::{PeerSession, open_tcp, open_ticket_v1};
 use portl_core::test_util::pair;
 use portl_core::ticket::schema::MetaCaps;
@@ -100,8 +101,9 @@ impl Rig {
         let (local, _) = listener.accept().await?;
         let pump = match mode {
             Mode::Delta => {
-                let (send, recv) =
+                let (send, recv, selected) =
                     open_delta_tcp(&peer.connection, &peer.session, HOST, port).await?;
+                assert_eq!(selected, DeltaMode::Compressed);
                 tokio::spawn(delta::client(
                     local,
                     send,
@@ -148,8 +150,19 @@ impl Rig {
     }
 
     async fn stop(self, peer: Peer) -> Result<()> {
-        shutdown(peer.connection, self.client, self.server, self.agent).await
+        shutdown(peer.connection, self.client, self.server, self.agent).await?;
+        // All expected dials were accepted by open(). Check the backlog after
+        // shutdown, when no retry can race this nonblocking accept.
+        no_pending_dial(self.destination)
     }
+}
+
+fn no_pending_dial(listener: TcpListener) -> Result<()> {
+    let Err(error) = listener.into_std()?.accept() else {
+        bail!("unexpected additional destination dial");
+    };
+    ensure!(error.kind() == ErrorKind::WouldBlock, "accept queue error");
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -175,22 +188,44 @@ async fn expect(socket: &mut TcpStream, bytes: &[u8]) -> Result<()> {
 const FIRST: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
     Transfer-Encoding: chunked\r\n\r\nb\r\ndata: one\n\n\r\n";
 const LAST: &[u8] = b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n";
+const HEALTH: &[u8] = b"GET / HTTP/1.1\r\nHost: example.invalid\r\nUser-Agent: Caddy\r\n\r\n";
+const OK: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}";
+const UPGRADE: &[u8] = b"GET /v1/responses HTTP/1.1\r\nHost: example.invalid\r\n\
+    Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+    Sec-WebSocket-Extensions: permessage-deflate\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+    Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
 
 impl Flow {
     async fn http(&mut self, request: &[u8]) -> Result<Duration> {
+        self.exchange(request, FIRST, LAST).await
+    }
+
+    async fn exchange(&mut self, request: &[u8], first: &[u8], rest: &[u8]) -> Result<Duration> {
         let mut received = vec![0; request.len()];
         let start = Instant::now();
-        self.app.write_all(request).await?;
-        self.backend.read_exact(&mut received).await?;
-        ensure!(received == request, "HTTP request mismatch");
-        self.backend.write_all(FIRST).await?;
-        let first = self.app.read_u8().await?;
+        tokio::try_join!(
+            self.app.write_all(request),
+            self.backend.read_exact(&mut received)
+        )?;
+        self.backend.write_all(first).await?;
+        let byte = self.app.read_u8().await?;
         let elapsed = start.elapsed();
-        ensure!(first == FIRST[0], "response first byte mismatch");
-        // A buffered-until-complete response deadlocks here, not a timing assertion.
-        expect(&mut self.app, &FIRST[1..]).await?;
-        self.backend.write_all(LAST).await?;
-        expect(&mut self.app, LAST).await?;
+        ensure!(received == request, "request mismatch");
+        ensure!(byte == first[0], "response first byte mismatch");
+        // Don't send the rest until the first event crosses the tunnel. Drain
+        // both sockets concurrently for payloads larger than TCP buffers.
+        expect(&mut self.app, &first[1..]).await?;
+        if !rest.is_empty() {
+            received.resize(rest.len(), 0);
+            tokio::try_join!(
+                self.backend.write_all(rest),
+                self.app.read_exact(&mut received)
+            )?;
+            ensure!(received == rest, "response mismatch");
+        }
         Ok(elapsed)
     }
 
@@ -221,10 +256,22 @@ fn request(prefix: &str, turn: usize, caller: &str, session: &str) -> String {
     let body = format!(
         r#"{{"model":"synthetic","stream":true,"messages":[{prefix}{{"role":"user","content":"Step {turn}"}}]}}"#
     );
+    post(&body, turn, caller, session)
+}
+
+fn post(body: &str, turn: usize, caller: &str, session: &str) -> String {
+    let headers = if turn.is_multiple_of(2) {
+        "Content-Type: application/json\r\nconversation_id: synthetic-thread"
+    } else {
+        "Conversation_Id: synthetic-thread\r\ncontent-type: application/json"
+    };
     format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: example.invalid\r\n\
-         Authorization: Bearer {caller}\r\nx-session-id: {session}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+         Authorization: Bearer {caller}\r\nsession_id: {session}\r\n{headers}\r\n\
+         X-Request-Id: req-{turn}\r\nX-Codex-Turn-State: turn-{turn}\r\n\
+         Idempotency-Key: key-{turn}\r\nX-Stainless-Retry-Count: {}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        turn % 3,
         body.len()
     )
 }
@@ -278,13 +325,55 @@ async fn http_pool_isolation_and_reconnect() -> Result<()> {
     .await?
 }
 
+#[tokio::test]
+async fn pooled_health_small_post_and_response_recovery() -> Result<()> {
+    // gzip of "{}"; its bytes must pass through, but not enter a dictionary.
+    const GZIP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+        Content-Encoding: gzip\r\nContent-Length: 22\r\n\r\n\
+        \x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xab\xae\x05\x00\x43\xbf\xa6\xa3\x02\x00\x00\x00";
+    const BUSY: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\
+        Transfer-Encoding: chunked\r\nRetry-After: 1\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    timeout(LIMIT, async {
+        let rig = Rig::start().await?;
+        let peer = rig.connect(true).await?;
+        let mut pooled = rig.open(&peer, Mode::Delta).await?;
+        let mut other = rig.open(&peer, Mode::Delta).await?;
+        let prefix = messages(64);
+        let chat = |turn| request(&prefix, turn, CALLER, SESSION);
+        let tiny = post(r#"{"input":[]}"#, 2, CALLER, SESSION);
+
+        pooled.exchange(HEALTH, OK, &[]).await?;
+        pooled.http(chat(1).as_bytes()).await?;
+        pooled.exchange(tiny.as_bytes(), OK, &[]).await?;
+        pooled.exchange(chat(3).as_bytes(), GZIP, &[]).await?;
+        other.exchange(tiny.as_bytes(), OK, &[]).await?;
+        other.http(chat(4).as_bytes()).await?;
+        let stats = other.finish().await?;
+        assert_eq!((stats.independent, stats.deltas), (0, 1));
+
+        // The failed turn used the last good base, but cannot become a base.
+        // The next success starts cold, then warms the same keepalive socket.
+        pooled.exchange(chat(5).as_bytes(), BUSY, &[]).await?;
+        pooled.http(chat(6).as_bytes()).await?;
+        pooled.http(chat(7).as_bytes()).await?;
+        let stats = pooled.finish().await?;
+        assert_eq!((stats.independent, stats.deltas), (2, 3));
+        rig.stop(peer).await
+    })
+    .await?
+}
+
 fn masked(opcode: u8, key: [u8; 4], text: &[u8]) -> Vec<u8> {
-    let mut frame = vec![opcode];
+    let mut frame = Vec::with_capacity(text.len() + 14);
+    frame.push(opcode);
     if text.len() < 126 {
         frame.push(0x80 | u8::try_from(text.len()).unwrap());
-    } else {
+    } else if let Ok(len) = u16::try_from(text.len()) {
         frame.push(0xfe);
-        frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&len.to_be_bytes());
+    } else {
+        frame.push(0xff);
+        frame.extend_from_slice(&(text.len() as u64).to_be_bytes());
     }
     frame.extend_from_slice(&key);
     frame.extend(text.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
@@ -293,19 +382,12 @@ fn masked(opcode: u8, key: [u8; 4], text: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn websocket_mask_control_and_fragmentation() -> Result<()> {
-    const UPGRADE: &[u8] = b"GET /stream HTTP/1.1\r\nHost: example.invalid\r\n\
-        Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-    const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
-        Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
     timeout(LIMIT, async {
         let rig = Rig::start().await?;
         let peer = rig.connect(true).await?;
         let mut ws = rig.open(&peer, Mode::Delta).await?;
-        ws.app.write_all(UPGRADE).await?;
-        expect(&mut ws.backend, UPGRADE).await?;
-        ws.backend.write_all(SWITCH).await?;
-        expect(&mut ws.app, SWITCH).await?;
+        // The server declined the extension; subsequent text is not deflated.
+        ws.exchange(UPGRADE, SWITCH, &[]).await?;
 
         let prefix = messages(200);
         let first = masked(0x81, [1, 2, 3, 4], format!("[{prefix}1]").as_bytes());
@@ -349,6 +431,13 @@ async fn requires_advertisement_and_permitted_destination() -> Result<()> {
                 .await
                 .is_err()
         );
+        let mut old = legacy.session.clone();
+        old.supported_alpns = vec!["portl/tcp-delta/v1".into()];
+        assert!(
+            open_delta_tcp(&legacy.connection, &old, HOST, port)
+                .await
+                .is_err()
+        );
         let mut raw = rig.open(&legacy, Mode::Raw).await?;
         let upload = request(&messages(4), 1, CALLER, SESSION);
         raw.http(upload.as_bytes()).await?;
@@ -373,7 +462,8 @@ async fn requires_advertisement_and_permitted_destination() -> Result<()> {
                 .await
                 .is_err()
         );
-        rig.stop(peer).await
+        rig.stop(peer).await?;
+        no_pending_dial(denied)
     })
     .await?
 }
@@ -393,50 +483,218 @@ async fn echo_probe(flow: &mut Flow) -> Result<Duration> {
     Ok(start.elapsed())
 }
 
-async fn profile(mode: Mode, name: &str) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Cold,
+    Warm,
+    WarmSibling,
+    Ws,
+}
+
+const SAMPLES: usize = 100;
+
+fn server_frame(wire: &mut Vec<u8>, payload: &str) {
+    assert!(payload.len() < 126);
+    wire.extend_from_slice(&[0x81, u8::try_from(payload.len()).unwrap()]);
+    wire.extend_from_slice(payload.as_bytes());
+}
+
+// Emit short token deltas, not the contiguous answer used by the next upload.
+// The split after one event also exercises streaming before the final chunk.
+fn streamed_reply(answer: &str, ws: bool) -> (Vec<u8>, usize) {
+    let mut wire = Vec::with_capacity(answer.len() * 16);
+    if !ws {
+        wire.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        );
+    }
+    let mut event = String::with_capacity(80);
+    let mut split = 0;
+    for token in answer.as_bytes().chunks(4) {
+        let token = str::from_utf8(token).unwrap();
+        event.clear();
+        if ws {
+            write!(
+                event,
+                r#"{{"type":"response.output_text.delta","delta":"{token}"}}"#
+            )
+            .unwrap();
+            server_frame(&mut wire, &event);
+        } else {
+            write!(
+                event,
+                r#"data: {{"choices":[{{"delta":{{"content":"{token}"}}}}]}}"#
+            )
+            .unwrap();
+            write!(wire, "{:x}\r\n{event}\n\n\r\n", event.len() + 2).unwrap();
+        }
+        if split == 0 {
+            split = wire.len();
+        }
+    }
+    if ws {
+        server_frame(&mut wire, r#"{"type":"response.completed"}"#);
+    } else {
+        wire.extend_from_slice(LAST);
+    }
+    (wire, split)
+}
+
+struct Turn {
+    upload: Vec<u8>,
+    reply: Vec<u8>,
+    split: usize,
+}
+
+impl Turn {
+    fn new(phase: Phase, history: &mut String, turn: usize) -> Self {
+        let ws = phase == Phase::Ws;
+        if phase != Phase::Cold && turn == SAMPLES / 2 {
+            let offset = history.find("sample 90 ").unwrap();
+            history.insert_str(offset, "revised ");
+        }
+        let mut rng = StdRng::seed_from_u64(turn as u64);
+        let start = history.len();
+        write!(
+            history,
+            r#"{{"role":"user","content":"Compare runs at step {turn}."}}"#
+        )
+        .unwrap();
+        let upload = if ws {
+            let body =
+                format!(r#"{{"type":"response.create","model":"synthetic","input":[{history}]}}"#);
+            masked(0x81, rng.next_u32().to_be_bytes(), body.as_bytes())
+        } else {
+            let body = format!(r#"{{"model":"synthetic","stream":true,"messages":[{history}]}}"#);
+            let cold_session;
+            let session = if phase == Phase::Cold {
+                cold_session = format!("00000000-0000-4000-8000-{turn:012}");
+                &cold_session
+            } else {
+                SESSION
+            };
+            post(&body, turn, CALLER, session).into_bytes()
+        };
+
+        // Usually ~2 KiB of new text. One larger turn overflows the 256 KiB
+        // SSE history tail while keeping the entire conversation well bounded.
+        let lines = if turn == 3 * SAMPLES / 4 { 384 } else { 36 };
+        let mut answer = String::with_capacity(lines * 64);
+        for i in 0..lines {
+            write!(
+                answer,
+                "Run {turn}.{i}: compare {:016x} against {:016x}. ",
+                rng.next_u64(),
+                rng.next_u64()
+            )
+            .unwrap();
+        }
+        let (reply, split) = streamed_reply(&answer, ws);
+        if phase == Phase::Cold {
+            history.truncate(start);
+        } else {
+            write!(history, r#",{{"role":"assistant","content":"{answer}"}},"#).unwrap();
+        }
+        Self {
+            upload,
+            reply,
+            split,
+        }
+    }
+
+    async fn run(&self, flow: &mut Flow) -> Result<Duration> {
+        let (first, rest) = self.reply.split_at(self.split);
+        flow.exchange(&self.upload, first, rest).await
+    }
+}
+
+async fn profile_phase(mode: Mode, name: &str, phase: Phase) -> Result<()> {
+    // A fresh QUIC connection per phase keeps sibling traffic (including late
+    // ACKs) out of every primary-only sample. Cold means cold request history,
+    // not a QUIC handshake; each of those turns uses a new session.
     let rig = Rig::start().await?;
     let peer = rig.connect(true).await?;
-    let prefix = messages(1024);
-    for (phase, count) in [("cold", 1), ("warm", 100), ("warm_sibling", 100)] {
-        let mut primary = rig.open(&peer, mode).await?;
-        let mut sibling = if phase == "warm_sibling" {
-            Some(rig.open(&peer, Mode::Raw).await?)
-        } else {
-            None
-        };
-        let mut ttft = Vec::with_capacity(count);
-        let mut rtts = Vec::with_capacity(count);
-        // Separate connection per mode. UDP counts include QUIC control/ACKs,
-        // stream finish and any sibling bytes, but exclude setup and teardown.
-        let before = peer.connection.stats();
-        for turn in 0..count {
-            let upload = request(&prefix, turn, CALLER, SESSION);
-            let primary_turn = primary.http(upload.as_bytes());
-            if let Some(echo) = &mut sibling {
-                let (first, rtt) = tokio::try_join!(primary_turn, echo_probe(echo))?;
-                ttft.push(first);
-                rtts.push(rtt);
-            } else {
-                ttft.push(primary_turn.await?);
-            }
-        }
-        let stats = primary.finish().await?;
-        if let Some(echo) = sibling {
-            echo.finish().await?;
-        }
-        let after = peer.connection.stats();
-        let report = json!({
-            "profile": "synthetic_loopback_iroh", "mode": name, "phase": phase, "n": count,
-            "upload": stats.upstream_bytes, "framed": stats.framed_bytes,
-            "independent": stats.independent, "deltas": stats.deltas,
-            "udp_tx": after.udp_tx.bytes - before.udp_tx.bytes,
-            "udp_rx": after.udp_rx.bytes - before.udp_rx.bytes,
-            "ttfb_us_p50_p95_p99": percentiles(&mut ttft),
-            "sibling_rtt_us_p50_p95_p99": (!rtts.is_empty()).then(|| percentiles(&mut rtts)),
-        });
-        println!("{report}");
+    let mut history = messages(1024);
+    let warm = matches!(phase, Phase::Warm | Phase::WarmSibling);
+    if warm {
+        let mut seed = rig.open(&peer, mode).await?;
+        Turn::new(phase, &mut history, 0).run(&mut seed).await?;
+        seed.finish().await?;
     }
+    let mut primary = rig.open(&peer, mode).await?;
+    let mut sibling = if phase == Phase::WarmSibling {
+        Some(rig.open(&peer, Mode::Raw).await?)
+    } else {
+        None
+    };
+    let mut ttfb = Vec::with_capacity(SAMPLES);
+    let mut rtts = Vec::new();
+    let mut health_gets = 0;
+    // UDP includes connection control and ACKs. Measure application traffic
+    // (including health, tiny POST, WS upgrade), not stream open or finish.
+    // TTFB and sibling RTT sample only the full chat turns.
+    let before = peer.connection.stats();
+    if phase == Phase::Ws {
+        primary.exchange(UPGRADE, SWITCH, &[]).await?;
+    }
+    for i in 1..=SAMPLES {
+        if warm && (i - 1).is_multiple_of(20) {
+            primary.exchange(HEALTH, OK, &[]).await?;
+            health_gets += 1;
+        }
+        if warm && i == SAMPLES / 3 {
+            let tiny = post(r#"{"input":[]}"#, i + SAMPLES, CALLER, SESSION);
+            primary.exchange(tiny.as_bytes(), OK, &[]).await?;
+        }
+        let turn = Turn::new(phase, &mut history, i);
+        if let Some(echo) = &mut sibling {
+            let (first, rtt) = tokio::try_join!(turn.run(&mut primary), echo_probe(echo))?;
+            ttfb.push(first);
+            rtts.push(rtt);
+        } else {
+            ttfb.push(turn.run(&mut primary).await?);
+        }
+    }
+    let after = peer.connection.stats();
+    let stats = primary.finish().await?;
+    if let Some(echo) = sibling {
+        echo.finish().await?;
+    }
+    if matches!(mode, Mode::Delta) {
+        let cold = match phase {
+            Phase::Cold => SAMPLES as u64,
+            Phase::Warm | Phase::WarmSibling => 0,
+            Phase::Ws => 1,
+        };
+        assert_eq!(
+            (stats.independent, stats.deltas),
+            (cold, SAMPLES as u64 - cold)
+        );
+    }
+    let report = json!({
+        "profile": "synthetic_loopback_iroh", "mode": name, "phase": phase, "n": ttfb.len(),
+        "upload": stats.upstream_bytes, "download": stats.downstream_bytes,
+        "framed": stats.framed_bytes, "independent": stats.independent, "deltas": stats.deltas,
+        "health_gets": health_gets, "tiny_posts": usize::from(warm),
+        "prefix_rewrites": usize::from(phase != Phase::Cold),
+        "udp_scope": if rtts.is_empty() { "primary_only_connection" } else { "primary_and_sibling_connection" },
+        "udp_tx": after.udp_tx.bytes - before.udp_tx.bytes,
+        "udp_rx": after.udp_rx.bytes - before.udp_rx.bytes,
+        "ttfb_us_p50_p95_p99": percentiles(&mut ttfb),
+        "sibling_n": rtts.len(),
+        "sibling_rtt_us_p50_p95_p99": (!rtts.is_empty()).then(|| percentiles(&mut rtts)),
+    });
+    println!("{report}");
     rig.stop(peer).await
+}
+
+async fn profile(mode: Mode, name: &str) -> Result<()> {
+    for phase in [Phase::Cold, Phase::Warm, Phase::WarmSibling, Phase::Ws] {
+        profile_phase(mode, name, phase).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

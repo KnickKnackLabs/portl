@@ -1,4 +1,7 @@
 use std::future::ready;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 
 use tokio::io::duplex;
 
@@ -175,6 +178,11 @@ async fn oversized_lengths_rejected_before_waiting_for_data() -> Result<()> {
     let (wire, _) = encode_bytes(&post()).await?;
     let header = &wire[..COMPRESSED_OVERHEAD];
     let mut cases = vec![vec![RAW, 255, 255, 255, 255]];
+    for field in [1..3, 3..7] {
+        let mut invalid = vec![PLAIN; PLAIN_OVERHEAD];
+        invalid[field].fill(255);
+        cases.push(invalid);
+    }
     for field in [1..3, 23..27, 35..39] {
         let mut invalid = header.to_vec();
         invalid[field].fill(255);
@@ -223,11 +231,175 @@ async fn tcp_write_failure_after_partial_dispatch_is_terminal() -> Result<()> {
         let mut prefix = [0; 128];
         reader.read_exact(&mut prefix).await?;
         drop(reader);
-        Ok::<_, std::io::Error>(prefix)
+        Ok::<_, io::Error>(prefix)
     };
     let send = async move { decode(wire.as_slice(), &mut writer, &state).await };
     let (result, received) = tokio::join!(send, receive);
     assert!(result.is_err());
     assert!(received? == request[..128]);
+    Ok(())
+}
+
+fn scoped_post(body: &str) -> Vec<u8> {
+    format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Authorization: Bearer test\r\nSession_id: example\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn skipped_requests_preserve_keepalive_and_sibling_history() -> Result<()> {
+    let get = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let large = scoped_post(&format!(r#"{{"input":"{}"}}"#, "hello".repeat(1000)));
+    let tiny = scoped_post("{}");
+    let unprofitable = scoped_post(r#"{"input":"abcdefghijklmnopqrstuvwxyz0123456789"}"#);
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    for sibling in [false, true] {
+        let clients = History::default();
+        let agents = History::default();
+        let client = Exchange::new(clients.clone(), "localhost", 8317);
+        let agent = Exchange::new(agents.clone(), "localhost", 8317);
+        let other_client = Exchange::new(clients, "localhost", 8317);
+        let other_agent = Exchange::new(agents, "localhost", 8317);
+        for (request, tag, warm) in [
+            (&get[..], PLAIN, false),
+            (&large, HTTP, false),
+            (&tiny, PLAIN, false),
+            (&large, HTTP, true),
+            (&unprofitable, PLAIN, false),
+            (&large, HTTP, true),
+        ] {
+            let (sender, receiver) = if sibling && tag == PLAIN {
+                (&other_client, &other_agent)
+            } else {
+                (&client, &agent)
+            };
+            let mut wire = Vec::new();
+            let stats = encode(request, &mut wire, sender).await?;
+            assert_eq!(wire[0], tag);
+            assert_eq!(stats.deltas, u64::from(warm));
+            assert_eq!(stats.upstream_bytes, request.len() as u64);
+            assert_eq!(stats.framed_bytes, wire.len() as u64);
+            if tag == PLAIN {
+                assert_eq!(wire.len(), PLAIN_OVERHEAD + request.len() + 1);
+                assert_eq!(stats.raw_bytes, stats.upstream_bytes);
+            } else {
+                assert_eq!(stats.raw_bytes, 0);
+            }
+            let mut output = Vec::new();
+            decode(wire.as_slice(), &mut output, receiver).await?;
+            assert!(output == request);
+            receiver.observe(reply);
+            sender.observe(reply);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_or_misclassified_plain_record_never_dispatches() -> Result<()> {
+    let (wire, _) = encode_bytes(&scoped_post("{}")).await?;
+    assert_eq!(wire[0], PLAIN);
+    for offset in 0..wire.len() - 1 {
+        let mut invalid = wire.clone();
+        invalid[offset] ^= 1;
+        let mut output = Vec::new();
+        assert!(
+            decode(invalid.as_slice(), &mut output, &exchange())
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+    }
+    let mut invalid = wire;
+    invalid[PLAIN_OVERHEAD] = b'X';
+    let check = guard(
+        &invalid[..PLAIN_GUARD],
+        &invalid[PLAIN_OVERHEAD..invalid.len() - 1],
+    );
+    invalid[PLAIN_GUARD..PLAIN_OVERHEAD].copy_from_slice(&check.to_be_bytes());
+    let mut output = Vec::new();
+    assert!(
+        decode(invalid.as_slice(), &mut output, &exchange())
+            .await
+            .is_err()
+    );
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_plain_write_leaves_only_the_dispatched_prefix() -> Result<()> {
+    let request = scoped_post("{}");
+    let (wire, _) = encode_bytes(&request).await?;
+    let (mut writer, mut reader) = duplex(12);
+    let state = exchange();
+    let mut prefix = [0; 8];
+    tokio::select! {
+        result = decode(wire.as_slice(), &mut writer, &state) => panic!("unexpected completion: {result:?}"),
+        result = reader.read_exact(&mut prefix) => { result?; }
+    }
+    drop(writer);
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).await?;
+    assert_eq!(prefix, request[..8]);
+    assert_eq!(remaining, request[8..12]);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PartialWriter {
+    output: Vec<u8>,
+    crossed_boundary: bool,
+}
+
+impl AsyncWrite for PartialWriter {
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        _: &mut TaskContext<'_>,
+        parts: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut remaining = 73;
+        for (index, part) in parts.iter().enumerate() {
+            let n = remaining.min(part.len());
+            self.crossed_boundary |= index > 0 && n > 0;
+            self.output.extend_from_slice(&part[..n]);
+            remaining -= n;
+        }
+        Poll::Ready(Ok(73 - remaining))
+    }
+
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.output.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn partial_vectored_dispatch_advances_across_head_and_body() -> Result<()> {
+    let request = post();
+    let (wire, _) = encode_bytes(&request).await?;
+    let mut writer = PartialWriter::default();
+    decode(wire.as_slice(), &mut writer, &exchange()).await?;
+    assert!(writer.crossed_boundary);
+    assert!(writer.output == request);
     Ok(())
 }

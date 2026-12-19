@@ -47,6 +47,19 @@ impl Anchor {
             Cow::Owned([rest, self.reply.as_ref()].concat())
         }
     }
+
+    fn encoding_prefix(&self, keep: usize, suffix_len: usize) -> Cow<'_, [u8]> {
+        // Offsets count backwards from the end of the raw prefix. The decoder
+        // can supply the full OMP history even if we only search its tail.
+        // Bound the bytes copied and indexed for a small edit, not just the
+        // table size. A 144 KiB rewrite can still search all 2.25 MiB.
+        let budget = (16 * suffix_len).max(8 * 1024);
+        if self.reply.len() >= budget {
+            return Cow::Borrowed(&self.reply[self.reply.len() - budget..]);
+        }
+        let start = self.body.len().saturating_sub(budget - self.reply.len());
+        self.dictionary(keep.max(start))
+    }
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -69,6 +82,29 @@ fn checked(result: zstd_safe::SafeResult) -> Result<usize> {
     result.map_err(|code| anyhow!("delta zstd: {}", zstd_safe::get_error_name(code)))
 }
 
+fn compress_suffix(suffix: &[u8], dictionary: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = CCtx::try_create().context("delta encoder unavailable")?;
+    checked(encoder.set_parameter(CParameter::CompressionLevel(3)))?;
+    checked(encoder.set_parameter(CParameter::ChecksumFlag(true)))?;
+    checked(encoder.set_parameter(CParameter::WindowLog(WINDOW_LOG)))?;
+    if !dictionary.is_empty() {
+        // At level 3 the two match tables use four bytes per entry. Size
+        // them for the searchable history, with room for a normal level-3
+        // source table on long inputs and a combined ceiling of 3 MiB.
+        let work = dictionary.len().max(suffix.len().min(128 * 1024));
+        let log = work.next_power_of_two().ilog2().clamp(12, 19);
+        checked(encoder.set_parameter(CParameter::HashLog(log)))?;
+        checked(encoder.set_parameter(CParameter::ChainLog(log - 1)))?;
+        // ref_prefix treats arbitrary bytes as raw history even when they start
+        // with zstd's trained-dictionary magic. load_dictionary auto-detects it.
+        checked(encoder.ref_prefix(dictionary))?;
+    }
+    let mut payload = Vec::with_capacity(zstd_safe::compress_bound(suffix.len()));
+    checked(encoder.compress2(&mut payload, suffix))?;
+    ensure!(payload.len() <= MAX_PAYLOAD, "delta payload too large");
+    Ok(payload)
+}
+
 pub fn encode(body: &[u8], anchor: Option<&Anchor>) -> Result<Encoded> {
     ensure!(body.len() <= MAX_BODY, "delta body too large");
     let (base, keep) = if let Some(anchor) = anchor {
@@ -78,25 +114,17 @@ pub fn encode(body: &[u8], anchor: Option<&Anchor>) -> Result<Encoded> {
         (0, 0)
     };
     let suffix = &body[keep..];
-    let dictionary = anchor
-        .filter(|_| !suffix.is_empty())
-        .map(|a| a.dictionary(keep))
-        .unwrap_or_default();
-    let mut encoder = CCtx::try_create().context("delta encoder unavailable")?;
-    checked(encoder.set_parameter(CParameter::CompressionLevel(3)))?;
-    checked(encoder.set_parameter(CParameter::ChecksumFlag(true)))?;
-    checked(encoder.set_parameter(CParameter::WindowLog(WINDOW_LOG)))?;
-    if !dictionary.is_empty() {
-        let log = dictionary.len().next_power_of_two().ilog2().clamp(17, 23);
-        checked(encoder.set_parameter(CParameter::HashLog(log)))?;
-        checked(encoder.set_parameter(CParameter::ChainLog(log)))?;
-        // ref_prefix treats arbitrary bytes as raw history even when they start
-        // with zstd's trained-dictionary magic. load_dictionary auto-detects it.
-        checked(encoder.ref_prefix(&dictionary))?;
+    let mut payload = if let Some(anchor) = anchor.filter(|_| suffix.len() >= 8) {
+        compress_suffix(suffix, &anchor.encoding_prefix(keep, suffix.len()))?
+    } else {
+        // A tiny block has no useful matches. Don't even assemble its prefix.
+        compress_suffix(suffix, &[])?
+    };
+    // Release large unused output reservations before queuing behind QUIC
+    // flow control. Avoid reallocating marginal or already small frames.
+    if payload.capacity() >= 64 * 1024 && payload.len() < payload.capacity() / 2 {
+        payload.shrink_to_fit();
     }
-    let mut payload = Vec::with_capacity(zstd_safe::compress_bound(suffix.len()));
-    checked(encoder.compress2(&mut payload, suffix))?;
-    ensure!(payload.len() <= MAX_PAYLOAD, "delta payload too large");
     Ok(Encoded {
         base,
         keep: keep.try_into()?,
@@ -155,7 +183,9 @@ pub fn decode(encoded: &Encoded, anchor: Option<&Anchor>) -> Result<Bytes> {
     let expected = len - keep;
     validate_frame(&encoded.payload, expected)?;
     let dictionary = anchor
-        .filter(|_| expected != 0)
+        // OMP may use the full prefix. Only skip it when even the minimum
+        // zstd match length (three bytes) cannot fit in the output.
+        .filter(|_| expected >= 3)
         .map(|a| a.dictionary(keep))
         .unwrap_or_default();
     let mut decoder = DCtx::try_create().context("delta decoder unavailable")?;
@@ -222,6 +252,43 @@ mod tests {
         missing_reply.reply = Bytes::new();
         assert!(decode(&frame, Some(&missing_reply)).is_err());
         base.body = prefix.into();
+        assert!(decode(&frame, Some(&base)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_accepts_matches_before_the_encoder_search_tail() -> Result<()> {
+        let body: Vec<_> = (0..1024_u32).flat_map(u32::to_le_bytes).collect();
+        let mut previous = vec![b'!'; MAX_REPLY];
+        previous[1..=body.len()].copy_from_slice(&body);
+        let mut base = anchor(previous);
+        // Simulate a peer searching all of the unkept body, not just its tail.
+        let frame = Encoded {
+            base: base.seq,
+            keep: 0,
+            len: body.len().try_into()?,
+            sum: xxh64(&body, 0),
+            payload: compress_suffix(&body, &base.body)?.into(),
+        };
+        assert_eq!(decode(&frame, Some(&base))?, body);
+        base.body = base.body.slice(body.len() + 1..);
+        assert!(decode(&frame, Some(&base)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn short_edit_uses_the_tail_of_a_long_raw_reply() -> Result<()> {
+        let mut base = anchor("keep-old");
+        let mut reply = zstd_safe::MAGIC_DICTIONARY
+            .to_le_bytes()
+            .repeat(MAX_REPLY / 4);
+        let tail: Vec<_> = (0..1024_u32).flat_map(u32::to_le_bytes).collect();
+        reply[MAX_REPLY - tail.len()..].copy_from_slice(&tail);
+        base.reply = reply.into();
+        let body = [b"keep-".as_slice(), &tail].concat();
+        let frame = encode(&body, Some(&base))?;
+        assert_eq!(decode(&frame, Some(&base))?, body);
+        base.reply = Bytes::new();
         assert!(decode(&frame, Some(&base)).is_err());
         Ok(())
     }
@@ -312,6 +379,69 @@ mod tests {
         frame.base = 0;
         frame.payload = vec![0; MAX_PAYLOAD + 1].into();
         assert!(decode(&frame, None).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rewrite_profile {
+    use std::time::{Duration, Instant};
+
+    use anyhow::Result;
+
+    use super::{Anchor, MAX_BODY, MAX_REPLY, decode, encode};
+
+    // Run the release lib test binary directly under /usr/bin/time -l with
+    // PORTL_DELTA_REWRITE=1 --exact delta::codec::rewrite_profile::large_rewrites
+    // --nocapture. This excludes Cargo, the transport and all other workloads.
+    #[test]
+    fn large_rewrites() -> Result<()> {
+        let measure = std::env::var_os("PORTL_DELTA_REWRITE").is_some();
+        let rounds = if measure { 32 } else { 1 };
+        let mut state = 1_u32;
+        let mut text = |size: usize| {
+            (0..size)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    b'A' + (state >> 28) as u8
+                })
+                .collect()
+        };
+        for size in [MAX_BODY / 2, MAX_BODY] {
+            let base = Anchor {
+                seq: 1,
+                body: text(size),
+                reply: text(MAX_REPLY),
+            };
+            // Rewrite from byte zero, change a field every 16 KiB, then
+            // append the previous answer in place of the old final section.
+            let mut body = base.body.to_vec();
+            let (history, answer) = body.split_at_mut(size - MAX_REPLY);
+            for block in history.chunks_exact_mut(16 * 1024) {
+                block[..4].copy_from_slice(b"edit");
+            }
+            answer.copy_from_slice(&base.reply);
+            let mut encoded = Duration::ZERO;
+            let mut decoded = Duration::ZERO;
+            let mut payload_bytes = 0;
+            for _ in 0..rounds {
+                let start = Instant::now();
+                let frame = encode(&body, Some(&base))?;
+                encoded += start.elapsed();
+                payload_bytes += frame.payload.len();
+                let start = Instant::now();
+                let restored = decode(&frame, Some(&base))?;
+                decoded += start.elapsed();
+                assert_eq!(restored, body);
+            }
+            if measure {
+                println!(
+                    "rewrite body_B={size} reply_B={MAX_REPLY} n={rounds} payload_B_total={payload_bytes} encode_us_total={} decode_us_total={}",
+                    encoded.as_micros(),
+                    decoded.as_micros()
+                );
+            }
+        }
         Ok(())
     }
 }

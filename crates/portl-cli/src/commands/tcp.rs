@@ -51,11 +51,6 @@ impl LocalForwardSpec {
     pub(crate) fn local_addr(&self) -> String {
         format!("{}:{}", self.bind, self.local_port)
     }
-
-    fn remote_addr(&self) -> String {
-        let suffix = if self.delta { "/delta" } else { "" };
-        format!("{}:{}{suffix}", self.remote_host, self.remote_port)
-    }
 }
 
 #[allow(clippy::format_push_string)]
@@ -67,17 +62,27 @@ fn render_startup_summary(
     let peer = portl_core::diagnostics::redact_arg(peer);
     let local_width = specs
         .iter()
+        .filter(|spec| !spec.delta)
         .map(|spec| spec.local_addr().len())
         .max()
         .unwrap_or(0);
-    let mut summary = format!("Forwarding through {peer}\n");
+    let mut summary = if local_width == 0 && dynamic_specs.is_empty() {
+        "TCP forwarding\n".to_owned()
+    } else {
+        format!("Forwarding through {peer}\n")
+    };
     if !specs.is_empty() {
         summary.push_str("\nTCP ports:\n");
     }
     for spec in specs {
+        if spec.delta {
+            summary.push_str("  -L  /delta (loopback, ordinary TCP if unavailable)\n");
+            continue;
+        }
         summary.push_str(&format!(
-            "  -L  {local:<local_width$} -> {peer}:{}\n",
-            spec.remote_addr(),
+            "  -L  {local:<local_width$} -> {peer}:{}:{}\n",
+            spec.remote_host,
+            spec.remote_port,
             local = spec.local_addr(),
         ));
     }
@@ -164,13 +169,15 @@ mod tests {
     fn delta_is_scoped_to_one_forward_and_requests_only_info_for_discovery() {
         let specs = [
             parse_local_spec("0.0.0.0:9000:db.internal:5432/tcp").unwrap(),
-            parse_local_spec("127.0.0.1:18317:127.0.0.1:8317/delta").unwrap(),
+            parse_local_spec("127.0.0.1:18080:private.test:8080/delta").unwrap(),
             parse_local_spec("8080").unwrap(),
         ];
-        let summary = render_startup_summary("vn3", &specs, &[]);
-        assert!(summary.contains("-> vn3:127.0.0.1:8317/delta\n"));
-        assert!(summary.contains("-> vn3:db.internal:5432\n"));
-        assert!(summary.contains("-> vn3:localhost:8080\n"));
+        let summary = render_startup_summary("app-peer", &specs, &[]);
+        assert!(summary.contains("  -L  /delta"));
+        assert!(!summary.contains("private.test"));
+        assert!(!summary.contains("18080"));
+        assert!(summary.contains("-> app-peer:db.internal:5432\n"));
+        assert!(summary.contains("-> app-peer:localhost:8080\n"));
         let plain = tcp_caps(&specs[..1]);
         assert!(plain.meta.is_none());
         assert_eq!(plain, tcp_caps(&[]));

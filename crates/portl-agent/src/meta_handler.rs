@@ -262,7 +262,9 @@ mod tests {
             upstream_port: 8080,
         };
         let delta = String::from_utf8_lossy(portl_core::delta::ALPN).into_owned();
-        assert!(supported_alpns(&AgentMode::Listener).contains(&delta));
+        let listener = supported_alpns(&AgentMode::Listener);
+        assert!(listener.contains(&delta));
+        assert!(!listener.iter().any(|alpn| alpn == "portl/tcp-delta/v1"));
         assert!(!supported_alpns(&gateway).contains(&delta));
     }
 }

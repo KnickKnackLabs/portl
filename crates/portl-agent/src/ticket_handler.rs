@@ -1,4 +1,4 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
@@ -177,7 +177,7 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
 
     let udp_context = Arc::new(UdpConnectionContext::new(state.udp_registry.clone()));
     // Never share anchors across authenticated connections, even on reconnect.
-    let delta_history = Arc::new(LazyLock::new(delta::History::default));
+    let delta_session = Arc::new(tcp_handler::DeltaSession::default());
     let conn_key = state.connections.insert(
         source_id,
         connection.clone(),
@@ -208,7 +208,7 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
         let session = session.clone();
         let state = Arc::clone(&state);
         let udp_context = Arc::clone(&udp_context);
-        let delta_history = Arc::clone(&delta_history);
+        let delta_session = Arc::clone(&delta_session);
         tokio::spawn(async move {
             match read_postcard_prefix::<portl_proto::wire::StreamPreamble>(
                 recv,
@@ -217,6 +217,8 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
             .await
             {
                 Ok((preamble, recv)) => {
+                    let delta_session =
+                        (preamble.alpn.as_bytes() == delta::ALPN).then_some(delta_session);
                     let result = match preamble.alpn.as_str() {
                         value
                             if value
@@ -289,10 +291,13 @@ pub(crate) async fn serve_connection(connection: Connection, state: Arc<AgentSta
                                 Ok(())
                             } else {
                                 state.metrics.tcp_streams_opened.inc();
-                                let history = (value.as_bytes() == delta::ALPN)
-                                    .then(|| LazyLock::force(&delta_history).clone());
                                 tcp_handler::serve_stream(
-                                    connection, session, send, recv, preamble, history,
+                                    connection,
+                                    session,
+                                    send,
+                                    recv,
+                                    preamble,
+                                    delta_session.as_deref(),
                                 )
                                 .await
                             }

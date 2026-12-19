@@ -11,12 +11,20 @@ pub(super) enum Outcome {
     Complete(Bytes),
     // Commit the same first response as for a split read, but stop tracking the stream.
     CompleteWithSurplus(Bytes),
+    // A known boundary, but neither the request nor reply may be published.
+    Discard { surplus: bool },
     Unsupported,
+}
+
+enum Capture {
+    Body,
+    RequestOnly,
+    Discard,
 }
 
 #[derive(Clone, Copy)]
 enum Phase {
-    Head,
+    Head { head_only: bool },
     Length(u64),
     Size,
     Chunk(u64),
@@ -28,6 +36,7 @@ enum Phase {
 
 pub(super) struct Response {
     phase: Phase,
+    capture: Capture,
     meta: Vec<u8>,
     tail: VecDeque<u8>,
 }
@@ -35,9 +44,18 @@ pub(super) struct Response {
 impl Response {
     pub(super) fn new() -> Self {
         Self {
-            phase: Phase::Head,
+            phase: Phase::Head { head_only: false },
+            capture: Capture::Body,
             meta: Vec::new(),
             tail: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn skipping(head_only: bool) -> Self {
+        Self {
+            phase: Phase::Head { head_only },
+            capture: Capture::Discard,
+            ..Self::new()
         }
     }
 
@@ -47,16 +65,23 @@ impl Response {
         }
         let Some(surplus) = self.consume(bytes) else {
             self.phase = Phase::Done;
+            self.tail = VecDeque::new();
             return Outcome::Unsupported;
         };
         if !matches!(self.phase, Phase::Done) {
             return Outcome::Pending;
         }
-        let tail = Vec::from(std::mem::take(&mut self.tail)).into();
-        if surplus == 0 {
-            Outcome::Complete(tail)
+        let surplus = surplus != 0;
+        let tail = std::mem::take(&mut self.tail);
+        let reply = match self.capture {
+            Capture::Body => Vec::from(tail).into(),
+            Capture::RequestOnly => Bytes::new(),
+            Capture::Discard => return Outcome::Discard { surplus },
+        };
+        if surplus {
+            Outcome::CompleteWithSurplus(reply)
         } else {
-            Outcome::CompleteWithSurplus(tail)
+            Outcome::Complete(reply)
         }
     }
 
@@ -65,7 +90,9 @@ impl Response {
             self.phase = match self.phase {
                 Phase::Length(left) | Phase::Chunk(left) => {
                     let n = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-                    self.append(&bytes[..n]);
+                    if matches!(self.capture, Capture::Body) {
+                        self.append(&bytes[..n]);
+                    }
                     bytes = &bytes[n..];
                     let left = left - n as u64;
                     match (matches!(self.phase, Phase::Chunk(_)), left) {
@@ -89,9 +116,13 @@ impl Response {
                         break;
                     }
                     let next = match phase {
-                        Phase::Head => framing(&self.meta)?,
+                        Phase::Head { head_only } => {
+                            framing(&self.meta, head_only, &mut self.capture)?
+                        }
                         Phase::Size => chunk_size(&self.meta[..self.meta.len() - 2])?,
-                        Phase::Trailers if valid_trailers(&self.meta) => Phase::Done,
+                        Phase::Trailers if valid_trailers(&self.meta, &mut self.capture) => {
+                            Phase::Done
+                        }
                         _ => return None,
                     };
                     self.meta.clear();
@@ -140,26 +171,32 @@ impl Response {
     }
 }
 
-fn framing(head: &[u8]) -> Option<Phase> {
+fn framing(head: &[u8], head_only: bool, capture: &mut Capture) -> Option<Phase> {
     let mut headers = [httparse::EMPTY_HEADER; 128];
     let mut response = httparse::Response::new(&mut headers);
     if response.parse(head).ok()? != httparse::Status::Complete(head.len())
         || head.get(12) != Some(&b' ')
-        || !matches!(response.code, Some(200..=203 | 207..=299))
+        || !matches!(response.code, Some(200..=599))
     {
         return None;
     }
+    // Interim and switching responses are not final message boundaries. For
+    // final replies, losing eligibility must never short-circuit framing checks.
+    let status = response.code?;
+    if !matches!(status, 200..=203 | 207..=299) {
+        *capture = Capture::Discard;
+    }
     let mut body = None;
     let mut typed = false;
-    let mut encoded = false;
     let mut trailers = false;
     for h in response.headers.iter() {
         let name = h.name;
         let value = h.value;
-        if sensitive(name) || is_any(name, &["upgrade", "content-range"]) {
+        if sensitive(name) || name.eq_ignore_ascii_case("content-range") {
+            *capture = Capture::Discard;
+        } else if name.eq_ignore_ascii_case("upgrade") {
             return None;
-        }
-        if name.eq_ignore_ascii_case("content-length") {
+        } else if name.eq_ignore_ascii_case("content-length") {
             if body.is_some() || !value.iter().all(u8::is_ascii_digit) {
                 return None;
             }
@@ -177,18 +214,24 @@ fn framing(head: &[u8]) -> Option<Phase> {
             body = Some(Phase::Size);
         } else if name.eq_ignore_ascii_case("content-type") {
             if typed || !supported_type(value) {
-                return None;
+                *capture = Capture::Discard;
             }
             typed = true;
         } else if name.eq_ignore_ascii_case("content-encoding") {
-            if encoded || !value.eq_ignore_ascii_case(b"identity") {
-                return None;
+            for coding in value.split(|&b| b == b',') {
+                let coding = coding.trim_ascii();
+                if !token(coding) {
+                    *capture = Capture::Discard;
+                } else if !coding.eq_ignore_ascii_case(b"identity")
+                    && matches!(capture, Capture::Body)
+                {
+                    *capture = Capture::RequestOnly;
+                }
             }
-            encoded = true;
         } else if name.eq_ignore_ascii_case("trailer") {
             for field in str::from_utf8(value).ok()?.split(',') {
                 let field = field.trim_ascii();
-                if !token(field.as_bytes()) || !allowed_trailer(field) {
+                if !token(field.as_bytes()) || !allowed_trailer(field, capture) {
                     return None;
                 }
             }
@@ -200,10 +243,20 @@ fn framing(head: &[u8]) -> Option<Phase> {
             return None;
         }
     }
-    if !typed || (trailers && !matches!(body, Some(Phase::Size))) {
+    if !typed {
+        *capture = Capture::Discard;
+    }
+    if trailers && !matches!(body, Some(Phase::Size)) {
         return None;
     }
-    body
+    // HEAD and 304 can describe the corresponding GET representation. Validate
+    // that metadata above, but never consume its length or a chunk terminator.
+    match status {
+        204 if body.is_some() => None,
+        204 | 304 => Some(Phase::Done),
+        _ if head_only => Some(Phase::Done),
+        _ => body,
+    }
 }
 
 fn is_any(name: &str, choices: &[&str]) -> bool {
@@ -234,30 +287,32 @@ fn sensitive(name: &str) -> bool {
     })
 }
 
-fn allowed_trailer(name: &str) -> bool {
-    !sensitive(name)
-        && !is_any(
-            name,
-            &[
-                "host",
-                "connection",
-                "upgrade",
-                "trailer",
-                "transfer-encoding",
-                "content-length",
-                "content-encoding",
-                "content-range",
-                "content-type",
-            ],
-        )
+fn allowed_trailer(name: &str, capture: &mut Capture) -> bool {
+    if sensitive(name) {
+        *capture = Capture::Discard;
+    }
+    !is_any(
+        name,
+        &[
+            "host",
+            "connection",
+            "upgrade",
+            "trailer",
+            "transfer-encoding",
+            "content-length",
+            "content-encoding",
+            "content-range",
+            "content-type",
+        ],
+    )
 }
 
-fn valid_trailers(block: &[u8]) -> bool {
+fn valid_trailers(block: &[u8], capture: &mut Capture) -> bool {
     let mut headers = [httparse::EMPTY_HEADER; 128];
     matches!(
         httparse::parse_headers(block, &mut headers),
         Ok(httparse::Status::Complete((n, fields)))
-            if n == block.len() && fields.iter().all(|h| allowed_trailer(h.name))
+            if n == block.len() && fields.iter().all(|h| allowed_trailer(h.name, capture))
     )
 }
 
@@ -324,6 +379,9 @@ mod tests {
         for split in 0..wire.len() {
             let mut r = Response::new();
             assert!(matches!(r.feed(&wire[..split]), Outcome::Pending));
+            if body.is_empty() {
+                assert_eq!(r.tail.capacity(), 0);
+            }
             assert!(matches!(r.feed(&wire[split..]), Outcome::Complete(b) if b == body));
         }
         let mut r = Response::new();
@@ -334,6 +392,24 @@ mod tests {
             ));
         }
         assert!(matches!(r.feed(&wire[wire.len() - 1..]), Outcome::Complete(b) if b == body));
+    }
+
+    fn discard_splits(wire: &str, start: fn() -> Response) {
+        let extra = format!("{wire}extra");
+        for end in [wire.len(), extra.len()] {
+            for split in 0..wire.len() {
+                let mut r = start();
+                assert!(matches!(
+                    r.feed(&extra.as_bytes()[..split]),
+                    Outcome::Pending
+                ));
+                assert_eq!(r.tail.capacity(), 0);
+                assert!(matches!(
+                    r.feed(&extra.as_bytes()[split..end]),
+                    Outcome::Discard { surplus } if surplus == (end != wire.len())
+                ));
+            }
+        }
     }
 
     #[test]
@@ -391,37 +467,131 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_sensitive_and_unsupported_headers() {
-        for field in [
-            "Content-Length: 0",
-            "Transfer-Encoding: chunked",
-            "Content-Encoding: gzip",
-            "Content-Type: application/json",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            "Set-Cookie: x=y",
-            "X-API-Key: x",
-            "Proxy-Authentication-Info: x",
-            "X-Auth-Token: x",
-            "Trailer: X-End",
-            "Content-Length : 0",
-            "X-Test: x\nX-Next: y",
+    fn encoded_success_only_publishes_the_request() {
+        for wire in [
+            format!("{JSON}Content-Encoding: gzip\r\nContent-Length: 4\r\n\r\nbody"),
+            format!("{SSE}Content-Encoding: br, zstd\r\n\r\n4\r\nbody\r\n0\r\nX-End: ok\r\n\r\n"),
         ] {
-            let wire = format!("{JSON}{field}\r\nContent-Length: 0\r\n\r\n");
+            all_splits(wire.as_bytes(), b"");
+            let extra = format!("{wire}extra");
             assert!(matches!(
-                Response::new().feed(wire.as_bytes()),
-                Outcome::Unsupported
+                Response::new().feed(extra.as_bytes()),
+                Outcome::CompleteWithSurplus(b) if b.is_empty()
             ));
         }
+    }
+
+    #[test]
+    fn skipped_get_consumes_the_body_but_head_only_consumes_metadata() {
+        for wire in [
+            format!("{JSON}Content-Length: 4\r\n\r\nbody"),
+            format!("{SSE}\r\n4\r\nbody\r\n0\r\nX-End: ok\r\n\r\n"),
+        ] {
+            discard_splits(&wire, || Response::skipping(false));
+            let end = wire.find("\r\n\r\n").unwrap() + 4;
+            discard_splits(&wire[..end], || Response::skipping(true));
+        }
+        discard_splits("HTTP/1.1 200 OK\r\n\r\n", || Response::skipping(true));
+        for wire in [
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 400\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            discard_splits(wire, Response::new);
+            discard_splits(wire, || Response::skipping(false));
+        }
+    }
+
+    #[test]
+    fn failed_sensitive_and_ineligible_responses_finish_without_history() {
         for prefix in [
-            "HTTP/1.1 101 Switching Protocols\r\nContent-Type: text/plain",
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json",
+            "HTTP/1.1 503 Unavailable\r\nContent-Type: application/json\r\nContent-Encoding: gzip",
             "HTTP/1.1 200 OK\r\nContent-Type: application/jsonx",
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-16",
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream",
             "HTTP/1.1 200 OK",
         ] {
-            let wire = format!("{prefix}\r\nContent-Length: 0\r\n\r\n");
+            discard_splits(
+                &format!("{prefix}\r\nContent-Length: 4\r\n\r\nbody"),
+                Response::new,
+            );
+            discard_splits(
+                &format!("{prefix}\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"),
+                Response::new,
+            );
+        }
+        for field in [
+            "Content-Type: application/json",
+            "Set-Cookie: x=y",
+            "X-API-Key: x",
+            "Proxy-Authentication-Info: x",
+            "X-Auth-Token: x",
+        ] {
+            discard_splits(
+                &format!(
+                    "{JSON}{field}\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nbody"
+                ),
+                Response::new,
+            );
+            discard_splits(
+                &format!("{SSE}{field}\r\n\r\n4\r\nbody\r\n0\r\n\r\n"),
+                Response::new,
+            );
+        }
+        discard_splits(
+            &format!("{SSE}Trailer: Set-Cookie\r\n\r\n4\r\nbody\r\n0\r\nSet-Cookie: x=y\r\n\r\n"),
+            Response::new,
+        );
+    }
+
+    #[test]
+    fn undeclared_sensitive_trailer_discards_an_already_collected_tail() {
+        let wire = format!("{SSE}\r\n4\r\nbody\r\n0\r\nSet-Cookie: x=y\r\n\r\n");
+        for split in 0..wire.len() {
+            let mut r = Response::new();
+            assert!(matches!(
+                r.feed(&wire.as_bytes()[..split]),
+                Outcome::Pending
+            ));
+            assert!(matches!(
+                r.feed(&wire.as_bytes()[split..]),
+                Outcome::Discard { surplus: false }
+            ));
+            assert_eq!(r.tail.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn ambiguous_framing_is_rejected_even_when_skipping() {
+        for field in [
+            "Content-Length: 0",
+            "Transfer-Encoding: chunked",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Trailer: X-End",
+            "Content-Length : 0",
+            "X-Test: x\nX-Next: y",
+        ] {
+            let wire = format!("{JSON}{field}\r\nContent-Length: 0\r\n\r\n");
+            for mut r in [
+                Response::new(),
+                Response::skipping(false),
+                Response::skipping(true),
+            ] {
+                assert!(matches!(r.feed(wire.as_bytes()), Outcome::Unsupported));
+            }
+        }
+        for wire in [
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 429 Busy\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 500 Error\r\nSet-Cookie: x=y\r\nContent-Length: -1\r\n\r\n",
+        ] {
             assert!(matches!(
                 Response::new().feed(wire.as_bytes()),
                 Outcome::Unsupported
@@ -449,15 +619,13 @@ mod tests {
             "10000000000000000\r\n",
             "1\r\nx!",
             "0\n\n",
-            "0\r\nSet-Cookie: x=y\r\n\r\n",
             "0\r\nContent-Length: 0\r\n\r\n",
             "0\r\nbroken\r\n\r\n",
         ] {
             let wire = format!("{SSE}\r\n{end}");
-            assert!(matches!(
-                Response::new().feed(wire.as_bytes()),
-                Outcome::Unsupported
-            ));
+            for mut r in [Response::new(), Response::skipping(false)] {
+                assert!(matches!(r.feed(wire.as_bytes()), Outcome::Unsupported));
+            }
         }
     }
 
@@ -495,12 +663,13 @@ mod tests {
             format!("{SSE}\r\n1;x="),
             format!("{SSE}\r\n0\r\nX-Pad: "),
         ] {
-            let mut r = Response::new();
-            assert!(matches!(r.feed(prefix.as_bytes()), Outcome::Pending));
-            assert!(matches!(
-                r.feed(&vec![b'x'; MAX_HEAD]),
-                Outcome::Unsupported
-            ));
+            for mut r in [Response::new(), Response::skipping(false)] {
+                assert!(matches!(r.feed(prefix.as_bytes()), Outcome::Pending));
+                assert!(matches!(
+                    r.feed(&vec![b'x'; MAX_HEAD]),
+                    Outcome::Unsupported
+                ));
+            }
         }
     }
 }

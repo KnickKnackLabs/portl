@@ -1,9 +1,10 @@
 # 04 — Protocols (ALPNs)
 
 Each protocol is a separate crate (`portl-proto-*`) implementing a common
-trait. All frames are **postcard**-encoded (matching the ticket wire
-format; see `030-tickets.md §2.1`). All streams are QUIC bidirectional
-streams. Datagrams are QUIC datagrams (RFC 9221).
+trait. Control frames use **postcard** (matching the ticket wire format;
+see `030-tickets.md §2.1`). Protocols may specify their own data framing.
+All streams are QUIC bidirectional streams. Datagrams are QUIC datagrams
+(RFC 9221).
 
 ## 1. Common handshake: `portl/ticket/v1`
 
@@ -351,45 +352,93 @@ because child presence bits must stay within the parent's presence bits.
 Wildcard listen rules only permit loopback bind hosts (`localhost`,
 `127.0.0.1`, `::1`); explicit host rules are required for non-loopback binds.
 
-### 4.4 `portl/tcp-delta/v1`
+### 4.4 `portl/tcp-delta/v2`
 
-This is an opt-in upload protocol for local TCP forwards. The client opens
-it only if `portl/meta/v1` `Info.supported_alpns` advertises it. Without that
-advertisement or permission to query `Info`, the client opens an ordinary
-`portl/tcp/v1` stream instead. Delta uses the same authenticated
-`TcpReq`/`TcpAck` handshake and destination checks as `tcp/v1`. After the
-handshake, only the client-to-agent direction uses delta records; the
-agent-to-client direction carries ordinary, unframed TCP bytes.
+Upload compression is opt-in per loopback local forward (`-L …/delta`).
+The client opens `portl/tcp-delta/v2` only if `portl/meta/v1`
+`Info.supported_alpns` advertises that exact version. If discovery is
+unavailable, only an older version is advertised, or the client already
+has 64 active delta streams on the authenticated connection, it opens an
+ordinary TCP stream from the start.
+
+Delta uses the authenticated `TcpReq`/`TcpAck` connect handshake and
+destination checks from `tcp/v1`. After those checks and before dialing,
+the agent chooses a mode. It allows up to 64 active compressed streams and
+eight resident HTTP history pools per process. Pools are acquired lazily
+for authenticated connections; an existing pool can be reused by sibling
+streams. If the agent cannot admit a compressed stream or assign its
+pool, it selects plain TCP on the **same** stream.
+
+On this ALPN only, a successful `TcpAck` is immediately followed by one
+byte, before any service bytes:
+
+| Byte | Forwarding mode |
+| --- | --- |
+| `0x00` | Plain, unframed TCP in both directions |
+| `0x01` | Delta records on upload only; unframed TCP on download |
+
+A rejected request or failed dial has no mode byte. A missing or unknown
+mode byte is a protocol error. The client waits for both a successful ACK
+and a valid mode before sending payload. Plain mode takes one authorized
+destination dial, just like compressed mode; it does not open another
+stream or retry the connection.
+
+In compressed mode, `R` carries raw TCP bytes, `H` carries compressed HTTP,
+and `W` carries compressed WebSocket text. An upload ends with a zero tag
+followed by QUIC FIN. The `P` record carries one complete, uncompressed
+HTTP request:
+
+```text
+'P' (0x50) | head_len:u16 | body_len:u32 | guard:u64 | head | body
+```
+
+Integers are big-endian. The fixed overhead is 15 bytes including the tag.
+Lengths count bytes: `head` includes the terminating blank line, and
+`body_len` is zero for a bodiless request. The guard is seed-zero XXH64 of
+the tag, both encoded lengths, the head, and the body, in wire order
+(excluding the guard itself). The agent checks the lengths, guard, and
+HTTP framing before writing any part of `P` to the destination.
 
 Portl can compress complete HTTP/1.1 JSON POST bodies with an unambiguous
-`Content-Length` and no transfer encoding, non-identity content encoding,
-or `Expect` header. It passes unsupported, oversized, ambiguous, or stalled
-traffic through uncompressed. It can also compress complete unfragmented
-masked text frames after a cleartext WebSocket GET upgrade with
-`Connection: Upgrade`, a `Sec-WebSocket-Key`, version 13, and no extensions.
-Other WebSocket frames pass through unchanged. TLS remains opaque.
+`Content-Length`, no transfer encoding or `Expect`, and no non-identity
+content encoding. Inspected heads are limited to 32 KiB, and eligible
+bodies and WebSocket text payloads to 2 MiB. `P` carries recognized
+bodiless requests (such as GET or HEAD) and eligible POSTs that are too
+small or do not compress enough. It preserves the previous history anchor
+and tracks the response boundary so later requests on the same keepalive
+connection can still use compression and history.
+
+Unsupported, oversized, ambiguous, or stalled traffic passes through
+uncompressed. If an eligible body stalls and its length is known, Portl
+passes through the remainder of that request and can resume parsing at
+the next exact boundary. It does not search for a boundary in opaque or
+ambiguous bytes. TLS remains opaque.
+
+Portl can also compress complete, unfragmented masked text frames after
+a supported cleartext WebSocket upgrade. If the request offered
+extensions, compression requires an observed valid `101` response
+accepting none. Accepted extensions or an unconfirmed upgrade remain
+uncompressed; Portl does not delay forwarding to wait for confirmation.
+Other WebSocket frames pass through unchanged. WebSocket history stays
+on its own stream.
 
 HTTP history reuse requires a supported inference endpoint (such as
-`/v1/responses` or `/v1/chat/completions`), a bearer token or API key, and an
-explicit `X-Session-Id`. The history is scoped to the destination,
-credentials, and session on the current authenticated connection, and is
-not kept across reconnects. Without a reliable match, uploads can still
-be compressed independently. WebSocket history is separate and stays on
-its own stream.
+`/v1/responses`), a bearer token or API key, and an explicit session
+identifier. Reuse is scoped to the destination, credentials, and session
+on the current authenticated connection; reconnecting starts fresh.
+Without a reliable match, uploads can still compress independently.
 
-Header blocks are limited to 32 KiB for inspection, and eligible request
-bodies and WebSocket text payloads are limited to 2 MiB. HTTP history is
-bounded to eight anchors per connection, each with at most 256 KiB of
-response body tail. Portl observes that tail as the reply flows, without
-delaying delivery. Only complete, eligible successful HTTP replies can
-seed reuse, including identity-encoded chunked SSE replies; headers, chunk
-framing, and trailers are not used as history.
+Each pool has eight history slots. Portl can retain up to 256 KiB of an
+eligible response's body tail per slot, including identity-encoded chunked
+SSE, without delaying delivery. Headers, chunk framing, and trailers are
+not used as history. A response with exact framing can finish an exchange
+without contributing a tail, for example when encoded, sensitive, or an
+error. Ambiguous framing or pipelining can disable history on that stream.
 
 The agent validates and reconstructs a complete compressed upload before
-writing it to the destination. If decoding fails, the stream fails; Portl
-does not switch protocols or replay the request. Earlier writes on the
-stream may already have reached the service, so an automatic retry could
-repeat a side effect.
+writing it to the destination. Setup, protocol, or forwarding failures
+do not trigger a protocol switch or replay; earlier writes may already
+have reached the service.
 
 ## 5. `portl/udp/v1` — UDP port forward
 
@@ -651,7 +700,7 @@ not support every ALPN. If/when that happens, the full
 | `portl/shell/v1` | ✓ (many) | — | yes | PTY latency matters; multi-stream |
 | `portl/tcp/v1` | ✓ | — | no | one stream per forwarded conn |
 | `portl/tcp/v2` | ✓ | — | no | connect plus reverse TCP listen/accepted streams |
-| `portl/tcp-delta/v1` | ✓ | — | no | opt-in upload compression for local forwards |
+| `portl/tcp-delta/v2` | ✓ | — | no | opt-in upload compression for local forwards |
 | `portl/udp/v1` | ✓ control | ✓ data | often | needs datagrams |
 | `portl/fs/v1` | ✓ | — | no | v0.2; deferred |
 | `portl/vpn/v1` | ✓ control | ✓ data | depends | needs datagrams |

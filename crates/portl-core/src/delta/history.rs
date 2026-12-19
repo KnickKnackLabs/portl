@@ -2,6 +2,7 @@
 //! Only the client knows the caller's scope. On the wire a generation names both
 //! a slot and its exact contents; the agent also checks the TCP destination.
 
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,6 +13,9 @@ use super::codec::Anchor;
 use super::response::{Outcome, Response};
 
 const SLOTS: usize = 8;
+// Keep the highest distinct generations, not a bitmap of adjacent sequence
+// numbers: failed reservations and activity in other slots can leave large gaps.
+const REPLAY_WINDOW: usize = 64;
 type Scope = [u8; 32];
 
 fn index(seq: u64) -> usize {
@@ -26,6 +30,7 @@ pub struct History(Arc<Mutex<Pool>>);
 struct Pool {
     last_issued: u64,
     slots: [Slot; SLOTS],
+    received: [VecDeque<u64>; SLOTS],
 }
 
 #[derive(PartialEq, Eq)]
@@ -44,10 +49,14 @@ struct Slot {
     body: Bytes,
     response: Option<Response>,
     reply: Option<Bytes>,
+    // Client only. Keep exactly one publication until compression decides if
+    // this generation will be sent. `based` outlives it until implicit receipt.
+    previous: Option<(Key, Anchor)>,
+    based: bool,
 }
 
 impl Slot {
-    fn claim(&mut self, seq: u64, key: Key, reuse: bool) -> Option<Anchor> {
+    fn claim(&mut self, seq: u64, key: Key) -> Option<(Key, Anchor)> {
         let old = mem::replace(
             self,
             Self {
@@ -56,14 +65,28 @@ impl Slot {
                 ..Self::default()
             },
         );
-        if !reuse {
-            return None;
+        Some((
+            old.key?,
+            Anchor {
+                seq: old.seq,
+                body: old.body,
+                reply: old.reply?,
+            },
+        ))
+    }
+
+    fn rollback(&mut self) {
+        if let Some((key, anchor)) = self.previous.take() {
+            *self = Self {
+                seq: anchor.seq,
+                key: Some(key),
+                body: anchor.body,
+                reply: Some(anchor.reply),
+                ..Self::default()
+            };
+        } else {
+            self.discard();
         }
-        Some(Anchor {
-            seq: old.seq,
-            body: old.body,
-            reply: old.reply?,
-        })
     }
 
     fn discard(&mut self) {
@@ -81,7 +104,36 @@ impl Pool {
         (slot.seq == seq && slot.key.is_some()).then_some(slot)
     }
 
+    fn remember(&mut self, seq: u64) -> Result<()> {
+        let seen = &mut self.received[index(seq)];
+        // Normal ordered traffic only appends, including after eviction.
+        let mut pos = if seen.back().is_none_or(|&last| last < seq) {
+            seen.len()
+        } else {
+            let Err(pos) = seen.binary_search(&seq) else {
+                bail!("duplicate HTTP history generation");
+            };
+            pos
+        };
+        if seen.len() == REPLAY_WINDOW {
+            ensure!(pos != 0, "HTTP history generation outside replay window");
+            seen.pop_front();
+            pos -= 1;
+        }
+        seen.insert(pos, seq);
+        Ok(())
+    }
+
     fn reserve(&mut self, key: Key) -> Option<(u64, Option<Anchor>)> {
+        // A tentative eviction still owns the old key. Letting another writer
+        // fork it here could restore two different generations on rollback.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.previous.as_ref().is_some_and(|(old, _)| *old == key))
+        {
+            return None;
+        }
         // Consider each slot once, in sequence order. Never wrap to a used id.
         let mut candidates = (self.last_issued.checked_add(1)?..=u64::MAX).take(SLOTS);
         let existing = self.slots.iter().position(|s| s.key.as_ref() == Some(&key));
@@ -102,7 +154,14 @@ impl Pool {
                 })?
         };
         self.last_issued = seq;
-        let anchor = self.slots[index(seq)].claim(seq, key, existing.is_some());
+        let slot = &mut self.slots[index(seq)];
+        slot.previous = slot.claim(seq, key);
+        slot.based = existing.is_some();
+        let anchor = if slot.based {
+            slot.previous.as_ref().map(|(_, anchor)| anchor.clone())
+        } else {
+            None
+        };
         Some((seq, anchor))
     }
 }
@@ -114,7 +173,7 @@ impl History {
 
     fn invalidate(&self, seq: u64) {
         if let Some(slot) = self.pool().current(seq) {
-            slot.discard();
+            slot.rollback();
         }
     }
 }
@@ -123,13 +182,36 @@ enum Stream {
     Idle,
     Reserved(u64),
     Pending(u64),
+    Skipping(Response),
     // The client may already have sent a request referencing the valid first
     // response before it received the surplus. Decode it, but never track it.
     Surplus,
-    Disabled,
+    // A disabled stream may still have one outbound record referencing a
+    // dictionary. Don't let another socket overtake it and evict that base.
+    Disabled(Option<u64>),
+}
+
+impl Stream {
+    fn after_response(surplus: bool) -> Self {
+        if surplus {
+            history_disabled("surplus");
+            Self::Surplus
+        } else {
+            Self::Idle
+        }
+    }
+}
+
+fn history_disabled(reason: &'static str) {
+    tracing::info!(
+        target: "portl_delta",
+        event = "portl.delta.history_disabled",
+        reason,
+    );
 }
 
 pub(super) struct Exchange {
+    pub(super) upgrade: super::upload::UpgradeObserver,
     history: History,
     host: Arc<str>,
     port: u16,
@@ -141,6 +223,7 @@ pub(super) struct Exchange {
 impl Exchange {
     pub(super) fn new(history: History, host: &str, port: u16) -> Self {
         Self {
+            upgrade: super::upload::UpgradeObserver::default(),
             history,
             host: Arc::from(host),
             port,
@@ -164,7 +247,7 @@ impl Exchange {
         let mut stream = self.stream();
         let Stream::Idle = *stream else {
             // Pipelining breaks the one-request/one-response correspondence.
-            self.disable(&mut stream);
+            self.disable(&mut stream, "pipeline");
             return (0, None);
         };
         let Some(scope) = scope else {
@@ -188,70 +271,161 @@ impl Exchange {
         }
         let key = self.key(None);
         let mut pool = self.history.pool();
-        let slot = &mut pool.slots[index(seq)];
-        // Other slots can arrive out of order on independent QUIC streams.
-        ensure!(seq > slot.seq, "stale HTTP history generation");
+        let slot = &pool.slots[index(seq)];
+        let stale = seq < slot.seq;
         if base != 0 {
             ensure!(
-                slot.seq == base && slot.key.as_ref() == Some(&key) && slot.reply.is_some(),
+                seq > slot.seq
+                    && slot.seq == base
+                    && slot.key.as_ref() == Some(&key)
+                    && slot.reply.is_some(),
                 "HTTP history base unavailable"
             );
         }
-        // A fresh independent upload can supersede an abandoned writer before
-        // the earlier TCP stream has observed its reset.
-        let anchor = slot.claim(seq, key, base != 0);
+        pool.remember(seq)?;
+        if stale {
+            // An unseen independent upload can arrive after its replacement.
+            // Decode it without ever claiming the newer generation.
+            *stream = if matches!(*stream, Stream::Surplus) {
+                Stream::Disabled(None)
+            } else {
+                Stream::Reserved(seq)
+            };
+            return Ok(None);
+        }
+        let slot = &mut pool.slots[index(seq)];
+        let previous = slot.claim(seq, key);
+        let anchor = if base == 0 {
+            None
+        } else {
+            previous.map(|(_, anchor)| anchor)
+        };
         if matches!(*stream, Stream::Surplus) {
             slot.discard();
-            *stream = Stream::Disabled;
+            *stream = Stream::Disabled(None);
         } else {
             *stream = Stream::Reserved(seq);
         }
         Ok(anchor)
     }
 
+    pub(super) fn plain(&self, head_only: bool) {
+        let mut stream = self.stream();
+        match *stream {
+            Stream::Idle => {}
+            // Only the client can fall back during compression. Neither peer
+            // has sent/received this generation, so undo the tentative eviction.
+            Stream::Reserved(seq) => self.history.invalidate(seq),
+            Stream::Disabled(Some(seq)) => {
+                // Surplus may have arrived while the encoder was running. A
+                // later plain request must NOT release an already sent pin.
+                if let Some(slot) = self.history.pool().current(seq)
+                    && slot.previous.is_some()
+                {
+                    slot.rollback();
+                    *stream = Stream::Disabled(None);
+                }
+                return;
+            }
+            _ => {
+                self.disable(&mut stream, "pipeline");
+                return;
+            }
+        }
+        *stream = Stream::Skipping(Response::skipping(head_only));
+    }
+
     pub(super) fn begin(&self, seq: u64, body: Bytes) {
         if seq == 0 {
-            self.bypass();
+            self.plain(false);
             return;
         }
         let mut stream = self.stream();
+        if matches!(*stream, Stream::Disabled(Some(current)) if current == seq) {
+            // Correlation was lost during compression. Commit the eviction
+            // without retaining a body; only a based record needs the pin.
+            if let Some(slot) = self.history.pool().current(seq) {
+                slot.previous = None;
+                if !slot.based {
+                    slot.discard();
+                    *stream = Stream::Disabled(None);
+                }
+            }
+            return;
+        }
         if !matches!(*stream, Stream::Reserved(current) if current == seq) {
             return;
         }
-        let response = Response::new();
         let mut pool = self.history.pool();
         let Some(slot) = pool.current(seq) else {
-            *stream = Stream::Disabled;
+            // A newer independent upload overtook this one before dispatch.
+            *stream = Stream::Skipping(Response::skipping(false));
             return;
         };
+        slot.previous = None;
         slot.body = body;
-        slot.response = Some(response);
+        slot.response = Some(Response::new());
         *stream = Stream::Pending(seq);
     }
 
-    fn disable(&self, stream: &mut Stream) {
-        if let Stream::Reserved(seq) | Stream::Pending(seq) = *stream {
-            self.history.invalidate(seq);
-        }
-        *stream = Stream::Disabled;
+    fn disable(&self, stream: &mut Stream, reason: &'static str) {
+        let pin = match *stream {
+            Stream::Disabled(_) => return,
+            Stream::Surplus => {
+                *stream = Stream::Disabled(None);
+                return;
+            }
+            Stream::Reserved(seq) | Stream::Pending(seq) => {
+                self.history.pool().current(seq).and_then(|slot| {
+                    if slot.previous.is_some() || slot.based {
+                        // Keep the tentative publication until plain/begin or
+                        // hold just the key and generation until stream drop.
+                        slot.body = Bytes::new();
+                        slot.response = None;
+                        Some(seq)
+                    } else {
+                        slot.discard();
+                        None
+                    }
+                })
+            }
+            Stream::Idle | Stream::Skipping(_) => None,
+        };
+        *stream = Stream::Disabled(pin);
+        history_disabled(reason);
     }
 
     pub(super) fn bypass(&self) {
-        self.disable(&mut self.stream());
+        self.disable(&mut self.stream(), "raw");
     }
 
     pub(super) fn observe(&self, bytes: &[u8]) {
+        self.upgrade.observe(bytes);
         if bytes.is_empty() {
             return;
         }
         let mut stream = self.stream();
-        let Stream::Pending(seq) = *stream else {
-            if matches!(*stream, Stream::Idle | Stream::Surplus) {
-                *stream = Stream::Surplus;
-            } else {
-                self.disable(&mut stream);
+        let seq = match &mut *stream {
+            Stream::Pending(seq) => *seq,
+            Stream::Skipping(response) => {
+                match response.feed(bytes) {
+                    Outcome::Pending => {}
+                    Outcome::Discard { surplus } => *stream = Stream::after_response(surplus),
+                    Outcome::Complete(_) => *stream = Stream::Idle,
+                    Outcome::CompleteWithSurplus(_) => *stream = Stream::after_response(true),
+                    Outcome::Unsupported => self.disable(&mut stream, "unsupported_response"),
+                }
+                return;
             }
-            return;
+            Stream::Idle => {
+                *stream = Stream::after_response(true);
+                return;
+            }
+            Stream::Reserved(_) => {
+                self.disable(&mut stream, "early_response");
+                return;
+            }
+            Stream::Surplus | Stream::Disabled(_) => return,
         };
 
         // Move just the observer out while feeding. Supersession can still drop
@@ -262,40 +436,55 @@ impl Exchange {
             .current(seq)
             .and_then(|slot| slot.response.take());
         let Some(mut response) = response else {
-            *stream = Stream::Disabled;
+            self.disable(&mut stream, "superseded");
             return;
         };
         let outcome = response.feed(bytes);
         let mut pool = self.history.pool();
         let Some(slot) = pool.current(seq) else {
-            *stream = Stream::Disabled;
+            drop(pool);
+            self.disable(&mut stream, "superseded");
             return;
         };
-        match outcome {
-            Outcome::Pending => slot.response = Some(response),
+        let surplus = match outcome {
+            Outcome::Pending => {
+                slot.response = Some(response);
+                return;
+            }
             Outcome::Complete(reply) => {
                 // The agent observes before forwarding; receipt of the same end
                 // on the client is therefore proof that the agent has this base.
                 slot.reply = Some(reply);
-                *stream = Stream::Idle;
+                false
             }
             Outcome::CompleteWithSurplus(reply) => {
                 // Match two separate reads: publish the exact first response
                 // and stop correlating subsequent requests on this stream.
                 slot.reply = Some(reply);
-                *stream = Stream::Surplus;
+                true
+            }
+            Outcome::Discard { surplus } => {
+                slot.discard();
+                surplus
             }
             Outcome::Unsupported => {
-                slot.discard();
-                *stream = Stream::Disabled;
+                drop(pool);
+                self.disable(&mut stream, "unsupported_response");
+                return;
             }
-        }
+        };
+        drop(pool);
+        *stream = Stream::after_response(surplus);
     }
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        self.bypass();
+        if let Stream::Reserved(seq) | Stream::Pending(seq) | Stream::Disabled(Some(seq)) =
+            *self.stream()
+        {
+            self.history.invalidate(seq);
+        }
     }
 }
 
@@ -371,11 +560,107 @@ mod tests {
         assert!(matches!(anonymous.reserve(None), (0, None)));
         anonymous.begin(0, Bytes::from_static(REQUEST));
         anonymous.observe(RESPONSE);
-        assert!(matches!(anonymous.reserve(Some(CALLER)), (0, None)));
+        let (_, base) = anonymous.reserve(Some(CALLER));
+        assert_eq!(base.expect("identified after independent reply").seq, seq);
+        anonymous.plain(false);
         start(&socket(&history), [2; 32]);
         start(&Exchange::new(history.clone(), "other", 8317), CALLER);
         start(&Exchange::new(history, "localhost", 8318), CALLER);
         assert_eq!(first.reserve(Some(CALLER)).1.expect("same caller").seq, seq);
+    }
+
+    #[test]
+    fn plain_get_head_and_tiny_post_skip_exactly_one_reply() -> Result<()> {
+        let client = socket(&History::default());
+        let agent = socket(&History::default());
+        let mut seq = start(&client, CALLER);
+        agent.lookup(seq, 0)?;
+        agent.begin(seq, Bytes::from_static(REQUEST));
+        agent.observe(RESPONSE);
+        client.observe(RESPONSE);
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 800\r\n\r\n";
+        for (head_only, response) in [
+            (false, RESPONSE),
+            (true, head.as_slice()),
+            (false, RESPONSE),
+        ] {
+            let (prefix, end) = response.split_at(response.len() - 1);
+            for side in [&agent, &client] {
+                side.plain(head_only);
+                side.observe(prefix);
+                side.observe(end);
+            }
+            let (next, anchor) = client.reserve(Some(CALLER));
+            assert_eq!(anchor.expect("same socket stays warm").seq, seq);
+            assert_eq!(agent.lookup(next, seq)?.expect("matching base").seq, seq);
+            for side in [&agent, &client] {
+                side.begin(next, Bytes::from_static(REQUEST));
+                side.observe(RESPONSE);
+            }
+            seq = next;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plain_fallback_restores_sibling_base_without_reissuing_generation() -> Result<()> {
+        let clients = History::default();
+        let agents = History::default();
+        let client = socket(&clients);
+        let agent = socket(&agents);
+        let seq = start(&client, CALLER);
+        agent.lookup(seq, 0)?;
+        agent.begin(seq, Bytes::from_static(REQUEST));
+        agent.observe(RESPONSE);
+        client.observe(RESPONSE);
+        let (unused, base) = client.reserve(Some(CALLER));
+        assert_eq!(base.expect("warm compressor").seq, seq);
+        assert_eq!(socket(&clients).reserve(Some(CALLER)).0, 0);
+        client.plain(false);
+        agent.plain(false);
+
+        let sibling = socket(&clients);
+        let peer = socket(&agents);
+        let (next, anchor) = sibling.reserve(Some(CALLER));
+        assert!(next > unused);
+        assert_eq!(anchor.expect("restored generation").seq, seq);
+        assert_eq!(peer.lookup(next, seq)?.expect("agent still warm").seq, seq);
+        for side in [&peer, &sibling] {
+            side.begin(next, Bytes::from_static(b"new"));
+            side.observe(RESPONSE);
+        }
+        agent.observe(RESPONSE);
+        client.observe(RESPONSE);
+        let (later, anchor) = client.reserve(Some(CALLER));
+        assert_eq!(anchor.expect("sibling won").seq, next);
+        assert_eq!(
+            agent.lookup(later, next)?.expect("matching base").body,
+            "new"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_after_tentative_eviction_restores_only_the_old_identity() {
+        let history = History::default();
+        let first = socket(&history);
+        let old = start(&first, CALLER);
+        first.observe(RESPONSE);
+        for caller in 2..=8 {
+            let other = socket(&history);
+            start(&other, [caller; 32]);
+            other.observe(RESPONSE);
+        }
+        let newcomer = socket(&history);
+        let (seq, base) = newcomer.reserve(Some([9; 32]));
+        assert!(base.is_none());
+        assert_eq!(index(seq), index(old));
+        assert_eq!(socket(&history).reserve(Some(CALLER)).0, 0);
+        assert_eq!(socket(&history).reserve(Some([9; 32])).0, 0);
+        newcomer.plain(false);
+        let (_, base) = first.reserve(Some(CALLER));
+        assert_eq!(base.expect("prior key restored").seq, old);
+        start(&socket(&history), [9; 32]);
     }
 
     #[test]
@@ -454,6 +739,71 @@ mod tests {
     }
 
     #[test]
+    fn losing_correlation_pins_only_the_in_flight_base_until_drop() {
+        for early in [true, false] {
+            let history = History::default();
+            let client = socket(&history);
+            let first = start(&client, CALLER);
+            client.observe(RESPONSE);
+            let (seq, base) = client.reserve(Some(CALLER));
+            assert_eq!(base.expect("warm request").seq, first);
+            if early {
+                client.observe(b"early");
+            }
+            client.begin(seq, Bytes::from_static(REQUEST));
+            client.plain(false);
+            client.observe(RESPONSE);
+            assert_eq!(socket(&history).reserve(Some(CALLER)).0, 0);
+            let mut active = Vec::new();
+            for caller in 2..=8 {
+                let other = socket(&history);
+                assert_ne!(index(start(&other, [caller; 32])), index(seq));
+                active.push(other);
+            }
+            assert_eq!(socket(&history).reserve(Some([9; 32])).0, 0);
+            drop(client);
+            let next = start(&socket(&history), CALLER);
+            assert_eq!(index(next), index(seq));
+            assert!(next > seq);
+        }
+    }
+
+    #[test]
+    fn late_independent_is_delivered_once_and_cannot_advance_or_revoke_history() -> Result<()> {
+        let history = History::default();
+        let latest = socket(&history);
+        latest.lookup(9, 0)?;
+        latest.begin(9, Bytes::from_static(REQUEST));
+        let late = socket(&history);
+        assert!(late.lookup(1, 0)?.is_none());
+        late.begin(1, Bytes::from_static(b"late independent"));
+        assert!(socket(&history).lookup(1, 0).is_err());
+        latest.observe(RESPONSE);
+        late.observe(RESPONSE);
+        assert!(socket(&history).lookup(9, 0).is_err());
+        assert!(late.lookup(1, 9).is_err());
+        let base = late.lookup(17, 9)?.expect("newer request preserved");
+        assert_eq!(base.body, REQUEST);
+        assert_eq!(base.reply, &b"{}"[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_window_counts_distinct_generations_even_across_large_gaps() -> Result<()> {
+        let history = History::default();
+        for n in 1..=REPLAY_WINDOW as u64 {
+            socket(&history).lookup(1 + 4096 * n, 0)?;
+        }
+        assert!(socket(&history).lookup(1, 0).is_err());
+        assert!(socket(&history).lookup(4097, 0).is_err());
+        assert!(socket(&history).lookup(4121, 0)?.is_none());
+        assert!(socket(&history).lookup(4121, 0).is_err());
+        assert!(socket(&history).lookup(4105, 0).is_err());
+        assert!(socket(&history).lookup(4129, 0)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn stale_begin_response_and_drop_cannot_overwrite_a_newer_writer() -> Result<()> {
         let history = History::default();
         let delayed = socket(&history);
@@ -504,6 +854,57 @@ mod tests {
         writer.observe(RESPONSE);
         let (_, anchor) = socket(&history).reserve(Some(CALLER));
         assert_eq!(anchor.expect("winning request published").body, REQUEST);
+    }
+
+    #[test]
+    fn rejected_request_is_retired_but_gzip_and_next_success_stay_warm() {
+        let history = History::default();
+        let client = socket(&history);
+        start(&client, CALLER);
+        client.observe(b"HTTP/1.1 429 Busy\r\nContent-Length: 2\r\n\r\nx");
+        assert_eq!(socket(&history).reserve(Some(CALLER)).0, 0);
+        client.observe(b"y");
+        let compressed = start(&client, CALLER);
+        client.observe(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+              Content-Encoding: gzip\r\nContent-Length: 2\r\n\r\n\x1f",
+        );
+        assert_eq!(socket(&history).reserve(Some(CALLER)).0, 0);
+        client.observe(b"\x8b");
+        let (seq, base) = client.reserve(Some(CALLER));
+        let base = base.expect("request only");
+        assert_eq!(base.seq, compressed);
+        assert_eq!(base.body, REQUEST);
+        assert!(base.reply.is_empty());
+        client.begin(seq, Bytes::from_static(b"next"));
+        client.observe(RESPONSE);
+        let (_, anchor) = socket(&history).reserve(Some(CALLER));
+        let anchor = anchor.expect("normal reply capture resumed");
+        assert_eq!(anchor.seq, seq);
+        assert_eq!(anchor.reply, &b"{}"[..]);
+    }
+
+    #[test]
+    fn ambiguous_or_surplus_replies_and_pipelined_skips_cannot_shift_receipts() {
+        for reply in [
+            b"HTTP/1.1 429 Busy\r\nContent-Length: 0\r\n\r\nextra".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n",
+        ] {
+            let history = History::default();
+            let client = socket(&history);
+            start(&client, CALLER);
+            client.observe(reply);
+            assert_eq!(client.reserve(Some(CALLER)).0, 0);
+            start(&socket(&history), CALLER);
+        }
+        let client = socket(&History::default());
+        client.plain(false);
+        client.observe(&RESPONSE[..RESPONSE.len() - 1]);
+        assert_eq!(client.reserve(Some(CALLER)).0, 0);
+        client.begin(0, Bytes::from_static(REQUEST));
+        client.observe(&RESPONSE[RESPONSE.len() - 1..]);
+        client.observe(RESPONSE);
+        assert_eq!(client.reserve(Some(CALLER)).0, 0);
     }
 
     #[test]

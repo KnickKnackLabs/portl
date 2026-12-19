@@ -296,15 +296,21 @@ async fn connect_peer_with_endpoint_inner(
         .as_ref()
         .is_some_and(|meta| meta.info)
     {
-        if let Ok(supported_alpns) = network_lifecycle::stream_setup(
+        match network_lifecycle::stream_setup(
             "peer protocol discovery",
             supported_alpns(&connected.connection, &connected.session),
         )
         .await
         {
-            connected.session.supported_alpns = supported_alpns;
-        } else {
-            debug!("failed to query peer supported ALPNs");
+            Ok(supported_alpns) => connected.session.supported_alpns = supported_alpns,
+            Err(error) => {
+                let reason = if error.is::<tokio::time::error::Elapsed>() {
+                    "setup_timeout"
+                } else {
+                    "discovery_failed"
+                };
+                debug!(event = "cli.peer.discovery.failed", reason);
+            }
         }
     }
     connected.transport_observer =

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, SendStream};
-use tokio::io::{AsyncWriteExt, copy};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::io::{BufferedRecv, read_postcard_prefix};
@@ -18,6 +18,33 @@ const MAX_TCP_ACK_BYTES: usize = 64 * 1024;
 const MAX_TCP_REQ_BYTES: usize = 64 * 1024;
 const MAX_TCP_PREAMBLE_BYTES: usize = 8 * 1024;
 
+/// The agent's mode byte on a successful TCP delta acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeltaMode {
+    Plain = 0,
+    Compressed = 1,
+}
+
+/// A negative TCP connect acknowledgement, distinct from a transport or framing error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TcpRequestRejected(String);
+
+fn check_connect_ack(ack: &TcpAck, alpn: &[u8]) -> Result<()> {
+    if ack.ok {
+        return Ok(());
+    }
+    if alpn == crate::delta::ALPN {
+        bail!(TcpRequestRejected("tcp delta request rejected".to_owned()));
+    }
+    let protocol = if alpn == ALPN_TCP_V2 { "tcp v2" } else { "tcp" };
+    let reason = ack.error.as_deref().unwrap_or("unknown error");
+    bail!(TcpRequestRejected(format!(
+        "{protocol} request rejected: {reason}"
+    )))
+}
+
 pub async fn open_tcp(
     connection: &Connection,
     session: &PeerSession,
@@ -30,17 +57,28 @@ pub async fn open_tcp(
     open_tcp_v1_connect(connection, session, host, port, ALPN_TCP_V1).await
 }
 
-/// Open a delta forward only after capability discovery. Never retry a dispatched request.
+/// Open only after capability discovery. Both modes use this stream; never retry the dial.
 pub async fn open_delta_tcp(
     connection: &Connection,
     session: &PeerSession,
     host: &str,
     port: u16,
-) -> Result<(SendStream, BufferedRecv)> {
+) -> Result<(SendStream, BufferedRecv, DeltaMode)> {
     if !session.supports_alpn(crate::delta::ALPN) {
         bail!("peer did not advertise TCP delta support");
     }
-    open_tcp_v1_connect(connection, session, host, port, crate::delta::ALPN).await
+    let (send, mut recv) =
+        open_tcp_v1_connect(connection, session, host, port, crate::delta::ALPN).await?;
+    let mode = read_delta_mode(&mut recv).await?;
+    Ok((send, recv, mode))
+}
+
+async fn read_delta_mode(recv: &mut (impl AsyncRead + Unpin)) -> Result<DeltaMode> {
+    match recv.read_u8().await.context("read TCP delta mode")? {
+        0 => Ok(DeltaMode::Plain),
+        1 => Ok(DeltaMode::Compressed),
+        _ => bail!("invalid TCP delta mode"),
+    }
 }
 
 async fn open_tcp_v1_connect(
@@ -68,12 +106,7 @@ async fn open_tcp_v1_connect(
         .read_frame(MAX_TCP_ACK_BYTES)
         .await?
         .context("missing tcp ack")?;
-    if !ack.ok {
-        bail!(
-            "tcp request rejected: {}",
-            ack.error.unwrap_or_else(|| "unknown error".to_owned())
-        );
-    }
+    check_connect_ack(&ack, alpn)?;
     Ok((send, recv))
 }
 
@@ -100,12 +133,7 @@ async fn open_tcp_v2_connect(
         .read_frame(MAX_TCP_ACK_BYTES)
         .await?
         .context("missing tcp v2 ack")?;
-    if !ack.ok {
-        bail!(
-            "tcp v2 request rejected: {}",
-            ack.error.unwrap_or_else(|| "unknown error".to_owned())
-        );
-    }
+    check_connect_ack(&ack, ALPN_TCP_V2)?;
     Ok((send, recv))
 }
 
@@ -454,7 +482,44 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use super::{TcpForwardStats, bind_local_forward_listener, format_close_line};
+    use super::{
+        ALPN_TCP_V1, ALPN_TCP_V2, DeltaMode, TcpAck, TcpForwardStats, TcpRequestRejected,
+        bind_local_forward_listener, check_connect_ack, format_close_line, read_delta_mode,
+    };
+
+    #[tokio::test]
+    async fn delta_mode_leaves_immediate_server_banner_intact() {
+        for (byte, expected) in [(0, DeltaMode::Plain), (1, DeltaMode::Compressed)] {
+            let bytes = [byte, 0, 1, b'X'];
+            let mut buffered = &bytes[..];
+            assert_eq!(read_delta_mode(&mut buffered).await.unwrap(), expected);
+            assert_eq!(buffered, &[0, 1, b'X']);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_or_missing_mode_is_not_a_plain_fallback() {
+        for mut bytes in [&[][..], &[2][..], &[255][..]] {
+            let err = read_delta_mode(&mut bytes).await.unwrap_err();
+            assert!(!err.is::<TcpRequestRejected>());
+        }
+    }
+
+    #[test]
+    fn negative_connect_ack_is_typed_and_delta_does_not_echo_peer_text() {
+        for alpn in [ALPN_TCP_V1, ALPN_TCP_V2, crate::delta::ALPN] {
+            let ack = TcpAck {
+                ok: false,
+                error: Some("peer detail".to_owned()),
+            };
+            let error = check_connect_ack(&ack, alpn).unwrap_err();
+            assert!(error.is::<TcpRequestRejected>());
+            assert_eq!(
+                error.to_string().contains("peer detail"),
+                alpn != crate::delta::ALPN
+            );
+        }
+    }
 
     #[tokio::test]
     async fn tcp_forward_listener_bind_fails_when_addr_is_in_use() {

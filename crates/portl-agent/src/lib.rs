@@ -236,7 +236,7 @@ pub use revocations::{RevocationRecord, RevocationSet};
 /// Listener mode serves every wire-level ALPN. Gateway mode is
 /// strictly a master-ticket-backed HTTP forwarder (see
 /// `src/gateway.rs`), so only `meta/v1` and `tcp/v1` streams are
-/// dispatched; `shell/v1`, `session/v1`, `tcp/v2`, `tcp-delta/v1`,
+/// dispatched; `shell/v1`, `session/v1`, `tcp/v2`, `tcp-delta/v2`,
 /// `udp/v1`, and `unix/v1` are closed at dispatch time.
 pub(crate) fn alpn_allowed_in_mode(mode: &AgentMode, alpn: &str) -> Result<(), &'static str> {
     match mode {
