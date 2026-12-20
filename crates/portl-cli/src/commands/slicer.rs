@@ -12,6 +12,8 @@ use portl_agent::{RevocationRecord, revocations};
 use portl_core::bootstrap::{Bootstrapper, ProvisionSpec};
 use portl_core::endpoint::Endpoint;
 use portl_core::id::{Identity, store};
+use portl_core::net::tcp_bridge::{PendingTcp, forward_tcp};
+use portl_core::net::tcp_client::TcpRequestRejected;
 use portl_core::net::{PeerSession, open_tcp, open_ticket_v1};
 use portl_core::ticket::hash::ticket_id;
 use portl_core::ticket::schema::{Capabilities, PortlTicket};
@@ -19,8 +21,7 @@ use slicer_portl::http::SlicerClient;
 use slicer_portl::{
     ADAPTER_NAME, SlicerBootstrapper, SlicerHandle, SlicerProvisionParams, parse_tag,
 };
-use tokio::io::{AsyncWriteExt, copy};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::alias_store::{AliasRecord, AliasStore, StoredSpec, now_unix_secs};
 use crate::commands::mint_root::{parse_caps, parse_ttl};
@@ -436,6 +437,7 @@ impl GatewayTunnel {
                         break;
                     }
                 };
+                let local = PendingTcp::new(local);
                 let connection = connection_for_task.clone();
                 let session = session_for_task.clone();
                 let remote_host = remote_host_for_task.clone();
@@ -476,36 +478,27 @@ impl Drop for GatewayTunnel {
 }
 
 async fn forward_one(
-    local: TcpStream,
+    local: PendingTcp,
     connection: Connection,
     session: PeerSession,
     remote_host: &str,
     remote_port: u16,
 ) -> Result<()> {
-    let (mut send, mut recv) = crate::commands::network_lifecycle::setup(
+    let (send, recv) = match crate::commands::network_lifecycle::setup(
         "slicer stream setup",
         open_tcp(&connection, &session, remote_host, remote_port),
     )
-    .await?;
-    let (mut local_read, mut local_write) = local.into_split();
-    let upstream = async {
-        copy(&mut local_read, &mut send)
-            .await
-            .context("copy local->gateway")?;
-        send.finish().context("finish gateway send")?;
-        Ok::<_, anyhow::Error>(())
+    .await
+    {
+        Ok(streams) => streams,
+        Err(error) => {
+            if error.is::<TcpRequestRejected>() {
+                drop(local.into_inner());
+            }
+            return Err(error);
+        }
     };
-    let downstream = async {
-        copy(&mut recv, &mut local_write)
-            .await
-            .context("copy gateway->local")?;
-        local_write
-            .shutdown()
-            .await
-            .context("shutdown local write")?;
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(upstream, downstream)?;
+    forward_tcp(local.into_inner(), send, recv).await?;
     Ok(())
 }
 

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use iroh::endpoint::{Connection, SendStream};
 use portl_core::io::BufferedRecv;
+use portl_core::net::tcp_bridge::PendingSend;
 use portl_core::net::{
     PeerSession, ShellClient, TcpListenControl, UnixListenControl, UnixListenOptions,
     accept_tcp_reverse_once, open_exec_with_env_and_controls, open_pty_exec_with_env_and_controls,
@@ -771,6 +772,7 @@ impl server::Handler for PortlSshServer {
         .await
         {
             Ok((send, recv)) => {
+                let send = PendingSend::new(send);
                 reply.accept().await;
                 spawn_direct_tcpip_bridge(channel, send, recv, host_to_connect.to_owned(), port);
             }
@@ -1170,7 +1172,7 @@ async fn control_loop(
 
 fn spawn_direct_tcpip_bridge(
     channel: Channel<Msg>,
-    mut send: SendStream,
+    mut send: PendingSend,
     mut recv: BufferedRecv,
     host: String,
     port: u16,
@@ -1179,7 +1181,7 @@ fn spawn_direct_tcpip_bridge(
         let mut stream = channel.into_stream();
         let (mut stream_read, mut stream_write) = tokio::io::split(&mut stream);
         let upstream = async {
-            tokio::io::copy(&mut stream_read, &mut send)
+            tokio::io::copy(&mut stream_read, send.get_mut())
                 .await
                 .context("copy SSH direct-tcpip to Portl tcp")?;
             send.finish().context("finish Portl tcp send")?;
@@ -1223,6 +1225,7 @@ fn spawn_remote_tcp_forward_accept_loop(
                     break;
                 }
             };
+            let send = PendingSend::new(accepted.send);
             match handle
                 .channel_open_forwarded_tcpip(
                     accepted.bind_host.clone(),
@@ -1235,7 +1238,7 @@ fn spawn_remote_tcp_forward_accept_loop(
                 Ok(channel) => {
                     spawn_direct_tcpip_bridge(
                         channel,
-                        accepted.send,
+                        send,
                         accepted.recv,
                         accepted.bind_host,
                         accepted.bind_port,

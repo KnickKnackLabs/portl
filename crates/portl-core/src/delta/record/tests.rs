@@ -56,6 +56,79 @@ async fn small_request_bypasses_busy_large_workers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cancelling_queued_encode_restores_previous_publication() -> Result<()> {
+    let clients = History::default();
+    let stream = || v3(clients.clone());
+    let request = scoped_post(&"a".repeat(1024));
+    let large = scoped_post(&"b".repeat(16 * 1024));
+    let first = stream();
+    let mut seed = Vec::new();
+    assert_eq!(
+        encode(request.as_slice(), &mut seed, &first)
+            .await?
+            .independent,
+        1
+    );
+    assert_ne!(seed[3..11], [0; 8]);
+    first.observe(SCOPE_REPLY);
+
+    let mut cancelled = Vec::new();
+    {
+        let _busy = CPU.acquire_many(2).await?;
+        let queued = stream();
+        // In-memory input and output cannot stall. Check that the encoder
+        // actually reserved this identity before parking on the CPU queue.
+        let pending = encode(large.as_slice(), &mut cancelled, &queued);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let mut sibling = Vec::new();
+        let stats = encode(request.as_slice(), &mut sibling, &stream()).await?;
+        assert_eq!(stats.independent, 1);
+        assert_eq!(sibling[3..19], [0; 16]);
+    }
+    assert!(cancelled.is_empty());
+
+    let mut next = Vec::new();
+    assert_eq!(
+        encode(request.as_slice(), &mut next, &stream())
+            .await?
+            .deltas,
+        1
+    );
+    assert_eq!(next[11..19], seed[3..11]);
+    let agents = History::default();
+    let agent = v3(agents.clone());
+    let mut output = Vec::new();
+    decode(seed.as_slice(), &mut output, &agent).await?;
+    assert!(output == request);
+    agent.observe(SCOPE_REPLY);
+    output.clear();
+    decode(next.as_slice(), &mut output, &v3(agents)).await?;
+    assert!(output == request);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_running_compute_keeps_permit_until_worker_exits() -> Result<()> {
+    static WORKERS: Semaphore = Semaphore::const_new(1);
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let pending = compute(&WORKERS, false, move || {
+        started.send(()).expect("caller waiting for worker");
+        wait.blocking_recv()?;
+        Ok(())
+    });
+    tokio::select! {
+        _ = pending => panic!("worker finished before release"),
+        ready = entered => ready?,
+    }
+    assert_eq!(WORKERS.available_permits(), 0);
+    release.send(()).expect("worker waiting for release");
+    let _returned = WORKERS.acquire().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn opaque_stream_crosses_record_boundaries() -> Result<()> {
     let bytes = vec![0xff; 2 * MAX_RAW + 17];
     let stats = round_trip(&bytes).await?;
@@ -549,6 +622,13 @@ async fn invalid_mask_length_never_dispatches_a_header() -> Result<()> {
     Ok(())
 }
 
+fn refresh_http_guard(wire: &mut [u8]) {
+    let head_len = usize::from(u16::from_be_bytes([wire[1], wire[2]]));
+    let head = &wire[COMPRESSED_OVERHEAD..][..head_len];
+    let check = guard(&wire[..GUARD_OFFSET], head);
+    wire[GUARD_OFFSET..COMPRESSED_OVERHEAD].copy_from_slice(&check.to_be_bytes());
+}
+
 #[tokio::test]
 async fn missing_anchor_and_corruption_never_dispatch_or_replay() -> Result<()> {
     let request = post();
@@ -557,9 +637,7 @@ async fn missing_anchor_and_corruption_never_dispatch_or_replay() -> Result<()> 
     missing[3..11].copy_from_slice(&9_u64.to_be_bytes());
     missing[11..19].copy_from_slice(&1_u64.to_be_bytes());
     let head_len = usize::from(u16::from_be_bytes([wire[1], wire[2]]));
-    let head = &wire[COMPRESSED_OVERHEAD..][..head_len];
-    let check = guard(&missing[..GUARD_OFFSET], head);
-    missing[GUARD_OFFSET..COMPRESSED_OVERHEAD].copy_from_slice(&check.to_be_bytes());
+    refresh_http_guard(&mut missing);
     let mut bad_header = wire.clone();
     bad_header[COMPRESSED_OVERHEAD] ^= 1;
     let mut bad_payload = wire.clone();
@@ -656,6 +734,144 @@ fn scoped_post(body: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+const SCOPE_REPLY: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+
+async fn scope_records(request: &[u8], version: Version) -> Result<(Vec<u8>, Vec<u8>)> {
+    let clients = History::default();
+    let stream = || Exchange::new(clients.clone(), "localhost", 8317, version);
+    let first = stream();
+    let mut seed = Vec::new();
+    let mut reuse = Vec::new();
+    assert_eq!(encode(request, &mut seed, &first).await?.independent, 1);
+    first.observe(SCOPE_REPLY);
+    assert_eq!(encode(request, &mut reuse, &stream()).await?.deltas, 1);
+    assert_eq!(seed[0], HTTP);
+    assert_eq!(reuse[0], HTTP);
+    assert_ne!(seed[3..11], [0; 8]);
+    assert_eq!(reuse[11..19], seed[3..11]);
+    Ok((seed, reuse))
+}
+
+#[tokio::test]
+async fn http_scope_rejects_mismatched_reuse_before_dispatch_or_claim() -> Result<()> {
+    let body = format!(r#"{{"input":"{}"}}"#, "hello".repeat(256));
+    let request = String::from_utf8(scoped_post(&body))?;
+    let mut failures = Vec::new();
+    for version in [Version::V2, Version::V3] {
+        let (seed, honest) = scope_records(request.as_bytes(), version).await?;
+        assert_eq!(honest[19..23], u32::try_from(body.len())?.to_be_bytes());
+        for (from, to) in [
+            ("Session_id: example", "Session_id: other"),
+            ("Bearer test", "Bearer other"),
+            ("Host: localhost", "Host: other.test"),
+            ("/v1/responses", "/v1/messages"),
+        ] {
+            // An independent sender produces a valid H with the same seq, base,
+            // keep and body metadata, but a different HTTP head and valid guard.
+            let changed = request.replace(from, to);
+            let (_, foreign) = scope_records(changed.as_bytes(), version).await?;
+            assert_eq!(foreign[3..GUARD_OFFSET], honest[3..GUARD_OFFSET]);
+
+            let agents = History::default();
+            let stream = || Exchange::new(agents.clone(), "localhost", 8317, version);
+            let first = stream();
+            let mut output = Vec::new();
+            decode(seed.as_slice(), &mut output, &first).await?;
+            assert!(output == request.as_bytes());
+            first.observe(SCOPE_REPLY);
+
+            output.clear();
+            let rejected = decode(foreign.as_slice(), &mut output, &stream()).await;
+            let written = output.len();
+            output.clear();
+            // The rejected record must not spend the generation or its base.
+            let accepted = decode(honest.as_slice(), &mut output, &stream()).await;
+            let exact = output == request.as_bytes();
+            if rejected.is_ok() || written != 0 || accepted.is_err() || !exact {
+                failures.push(format!(
+                    "{version:?} {from}: foreign {rejected:?}, wrote {written} bytes; \
+                     honest {accepted:?}, exact={exact}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_scope_rejects_unscoped_generations_and_untracked_reuse() -> Result<()> {
+    let request = String::from_utf8(scoped_post(&"x".repeat(1024)))?;
+    for version in [Version::V2, Version::V3] {
+        let (seed, honest) = scope_records(request.as_bytes(), version).await?;
+        let agents = History::default();
+        let stream = || Exchange::new(agents.clone(), "localhost", 8317, version);
+        let mut output = Vec::new();
+        for field in ["Session_id: example\r\n", "Authorization: Bearer test\r\n"] {
+            let unscoped = request.replace(field, "");
+            let sender = Exchange::new(History::default(), "localhost", 8317, version);
+            let mut wire = Vec::new();
+            encode(unscoped.as_bytes(), &mut wire, &sender).await?;
+            assert_eq!(wire[0], HTTP);
+            assert_eq!(wire[3..19], [0; 16]);
+            // A well-formed independent H cannot claim a generation without
+            // both identity fields, even with the guard recomputed.
+            wire[3..11].copy_from_slice(&seed[3..11]);
+            refresh_http_guard(&mut wire);
+            assert!(
+                decode(wire.as_slice(), &mut output, &stream())
+                    .await
+                    .is_err()
+            );
+            assert!(output.is_empty());
+        }
+
+        // Even a correctly scoped delta cannot use an unpublished base.
+        assert!(
+            decode(honest.as_slice(), &mut output, &stream())
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        let first = stream();
+        decode(seed.as_slice(), &mut output, &first).await?;
+        assert!(output == request.as_bytes());
+        first.observe(SCOPE_REPLY);
+        output.clear();
+
+        let mut untracked = honest.clone();
+        untracked[3..11].fill(0);
+        refresh_http_guard(&mut untracked);
+        assert!(
+            decode(untracked.as_slice(), &mut output, &stream())
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        decode(honest.as_slice(), &mut output, &stream()).await?;
+        assert!(output == request.as_bytes());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_scope_allows_untracked_independent_requests() -> Result<()> {
+    let request = post();
+    for version in [Version::V2, Version::V3] {
+        let stream = || Exchange::new(History::default(), "localhost", 8317, version);
+        let mut wire = Vec::new();
+        let stats = encode(request.as_slice(), &mut wire, &stream()).await?;
+        assert_eq!(stats.independent, 1);
+        assert_eq!(wire[0], HTTP);
+        assert_eq!(wire[3..19], [0; 16]); // seq = base = 0
+        let mut output = Vec::new();
+        decode(wire.as_slice(), &mut output, &stream()).await?;
+        assert!(output == request);
+    }
+    Ok(())
 }
 
 #[tokio::test]

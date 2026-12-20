@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, SendStream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpListener;
 
 use crate::delta::Version;
 use crate::io::{BufferedRecv, read_postcard_prefix};
@@ -13,6 +13,7 @@ use crate::wire::tcp::{
     ALPN_TCP_V1, ALPN_TCP_V2, TcpAck, TcpListenAck, TcpOp, TcpReq, TcpReqV2, TcpReqV2Tail,
 };
 
+use super::tcp_bridge::{PendingSend, PendingTcp, forward_tcp};
 use super::{PeerSession, stream_priority};
 
 const MAX_TCP_ACK_BYTES: usize = 64 * 1024;
@@ -52,10 +53,13 @@ pub async fn open_tcp(
     host: &str,
     port: u16,
 ) -> Result<(SendStream, BufferedRecv)> {
-    if session.supports_alpn(ALPN_TCP_V2) {
-        return open_tcp_v2_connect(connection, session, host, port).await;
-    }
-    open_tcp_v1_connect(connection, session, host, port, ALPN_TCP_V1).await
+    let alpn = if session.supports_alpn(ALPN_TCP_V2) {
+        ALPN_TCP_V2
+    } else {
+        ALPN_TCP_V1
+    };
+    let (send, recv) = request_connect(connection, session, host, port, alpn).await?;
+    Ok((send.into_inner(), recv))
 }
 
 /// Select the newest TCP delta version advertised by this authenticated session.
@@ -78,7 +82,7 @@ pub async fn open_delta_tcp(
     if !session.supports_alpn(alpn) {
         bail!("peer did not advertise TCP delta support");
     }
-    let (send, mut recv) = open_tcp_v1_connect(connection, session, host, port, alpn)
+    let (send, recv) = request_connect(connection, session, host, port, alpn)
         .await
         .map_err(|err| {
             if err.is::<TcpRequestRejected>() {
@@ -88,8 +92,15 @@ pub async fn open_delta_tcp(
                 anyhow::anyhow!("open TCP delta stream failed")
             }
         })?;
+    finish_delta_open(send, recv).await
+}
+
+async fn finish_delta_open(
+    send: PendingSend,
+    mut recv: BufferedRecv,
+) -> Result<(SendStream, BufferedRecv, DeltaMode)> {
     let mode = read_delta_mode(&mut recv).await?;
-    Ok((send, recv, mode))
+    Ok((send.into_inner(), recv, mode))
 }
 
 async fn read_delta_mode(recv: &mut (impl AsyncRead + Unpin)) -> Result<DeltaMode> {
@@ -104,59 +115,54 @@ async fn read_delta_mode(recv: &mut (impl AsyncRead + Unpin)) -> Result<DeltaMod
     }
 }
 
-async fn open_tcp_v1_connect(
+async fn request_connect(
     connection: &Connection,
     session: &PeerSession,
     host: &str,
     port: u16,
     alpn: &[u8],
-) -> Result<(SendStream, BufferedRecv)> {
-    let req = TcpReq {
-        preamble: StreamPreamble {
-            peer_token: session.peer_token,
-            alpn: String::from_utf8_lossy(alpn).into_owned(),
-        },
-        host: host.to_owned(),
-        port,
-    };
-    let (mut send, recv) = connection.open_bi().await.context("open tcp stream")?;
-    stream_priority::apply(&send, stream_priority::forward());
-    send.write_all(&postcard::to_stdvec(&req).context("encode tcp request")?)
+) -> Result<(PendingSend, BufferedRecv)> {
+    let v2 = alpn == ALPN_TCP_V2;
+    let protocol = if v2 { "tcp v2" } else { "tcp" };
+    let (send, recv) = connection
+        .open_bi()
         .await
-        .context("write tcp request")?;
-    let mut recv = BufferedRecv::new(recv, Vec::new());
-    let ack: TcpAck = recv
-        .read_frame(MAX_TCP_ACK_BYTES)
-        .await?
-        .context("missing tcp ack")?;
-    check_connect_ack(&ack, alpn)?;
-    Ok((send, recv))
-}
-
-async fn open_tcp_v2_connect(
-    connection: &Connection,
-    session: &PeerSession,
-    host: &str,
-    port: u16,
-) -> Result<(SendStream, BufferedRecv)> {
-    let req = tcp_v2_req(
-        session,
-        TcpOp::Connect {
+        .with_context(|| format!("open {protocol} stream"))?;
+    let mut send = PendingSend::new(send);
+    stream_priority::apply(send.get_mut(), stream_priority::forward());
+    // Both delta versions use the original TCP connect request, not TcpReqV2.
+    let request = if v2 {
+        postcard::to_stdvec(&tcp_v2_req(
+            session,
+            TcpOp::Connect {
+                host: host.to_owned(),
+                port,
+            },
+        ))
+    } else {
+        postcard::to_stdvec(&TcpReq {
+            preamble: StreamPreamble {
+                peer_token: session.peer_token,
+                alpn: String::from_utf8_lossy(alpn).into_owned(),
+            },
             host: host.to_owned(),
             port,
-        },
-    );
-    let (mut send, recv) = connection.open_bi().await.context("open tcp v2 stream")?;
-    stream_priority::apply(&send, stream_priority::forward());
-    send.write_all(&postcard::to_stdvec(&req).context("encode tcp v2 request")?)
+        })
+    };
+    send.get_mut()
+        .write_all(&request.with_context(|| format!("encode {protocol} request"))?)
         .await
-        .context("write tcp v2 request")?;
+        .with_context(|| format!("write {protocol} request"))?;
     let mut recv = BufferedRecv::new(recv, Vec::new());
     let ack: TcpAck = recv
         .read_frame(MAX_TCP_ACK_BYTES)
         .await?
-        .context("missing tcp v2 ack")?;
-    check_connect_ack(&ack, ALPN_TCP_V2)?;
+        .with_context(|| format!("missing {protocol} ack"))?;
+    if let Err(rejection) = check_connect_ack(&ack, alpn) {
+        // The peer declined the request. Preserve that result even if it already closed.
+        let _ = send.finish();
+        return Err(rejection);
+    }
     Ok((send, recv))
 }
 
@@ -231,10 +237,11 @@ pub async fn accept_tcp_reverse_once(
     bind_host: &str,
     bind_port: u16,
 ) -> Result<AcceptedTcpReverse> {
-    let (mut send, recv) = connection
+    let (send, recv) = connection
         .accept_bi()
         .await
         .context("accept reverse tcp stream")?;
+    let mut send = PendingSend::new(send);
     let (preamble, mut recv) = read_postcard_prefix::<StreamPreamble>(recv, MAX_TCP_PREAMBLE_BYTES)
         .await
         .context("read reverse tcp preamble")?;
@@ -246,7 +253,12 @@ pub async fn accept_tcp_reverse_once(
     if req.preamble.peer_token != session.peer_token
         || req.preamble.alpn != String::from_utf8_lossy(ALPN_TCP_V2)
     {
-        write_tcp_ack(&mut send, false, Some("invalid tcp v2 preamble".to_owned())).await?;
+        write_tcp_ack(
+            send.get_mut(),
+            false,
+            Some("invalid tcp v2 preamble".to_owned()),
+        )
+        .await?;
         send.finish().context("finish invalid reverse tcp ack")?;
         bail!("invalid reverse tcp preamble")
     }
@@ -259,7 +271,7 @@ pub async fn accept_tcp_reverse_once(
     } = req.op
     else {
         write_tcp_ack(
-            &mut send,
+            send.get_mut(),
             false,
             Some("unexpected reverse tcp operation".to_owned()),
         )
@@ -269,7 +281,7 @@ pub async fn accept_tcp_reverse_once(
     };
     if accepted_host != bind_host || accepted_port != bind_port {
         write_tcp_ack(
-            &mut send,
+            send.get_mut(),
             false,
             Some(format!(
                 "unexpected reverse tcp listener {accepted_host}:{accepted_port}"
@@ -281,13 +293,13 @@ pub async fn accept_tcp_reverse_once(
         bail!("unexpected reverse tcp listener {accepted_host}:{accepted_port}")
     }
 
-    write_tcp_ack(&mut send, true, None).await?;
+    write_tcp_ack(send.get_mut(), true, None).await?;
     Ok(AcceptedTcpReverse {
         bind_host: accepted_host,
         bind_port: accepted_port,
         originator_host,
         originator_port,
-        send,
+        send: send.into_inner(),
         recv,
     })
 }
@@ -394,6 +406,7 @@ async fn run_local_forward_with_listener_logged(
             .accept()
             .await
             .context("accept local tcp connection")?;
+        let local = PendingTcp::new(local);
         let connection = connection.clone();
         let session = session.clone();
         let remote_host = remote_host.clone();
@@ -432,34 +445,23 @@ fn log_forward_line(log_to_stderr: bool, line: &str) {
 }
 
 async fn forward_one(
-    local: TcpStream,
+    local: PendingTcp,
     connection: Connection,
     session: PeerSession,
     remote_host: &str,
     remote_port: u16,
 ) -> Result<TcpForwardStats> {
-    let (mut send, mut recv) = open_tcp(&connection, &session, remote_host, remote_port).await?;
-    let (mut local_read, mut local_write) = local.into_split();
-
-    let upstream = async {
-        let copied = copy(&mut local_read, &mut send)
-            .await
-            .context("copy local->remote")?;
-        send.finish().context("finish remote tcp send")?;
-        Ok::<_, anyhow::Error>(copied)
+    let (send, recv) = match open_tcp(&connection, &session, remote_host, remote_port).await {
+        Ok(streams) => streams,
+        Err(err) => {
+            if err.is::<TcpRequestRejected>() {
+                // A definite refusal is not an interrupted transfer.
+                drop(local.into_inner());
+            }
+            return Err(err);
+        }
     };
-    let downstream = async {
-        let copied = copy(&mut recv, &mut local_write)
-            .await
-            .context("copy remote->local")?;
-        local_write
-            .shutdown()
-            .await
-            .context("shutdown local write")?;
-        Ok::<_, anyhow::Error>(copied)
-    };
-
-    let (upstream_bytes, downstream_bytes) = tokio::try_join!(upstream, downstream)?;
+    let (upstream_bytes, downstream_bytes) = forward_tcp(local.into_inner(), send, recv).await?;
     Ok(TcpForwardStats {
         upstream_bytes,
         downstream_bytes,
@@ -505,15 +507,31 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream};
     use tokio::io::AsyncReadExt;
 
+    use crate::endpoint::Endpoint;
     use crate::test_util::pair;
 
     use super::{
-        ALPN_TCP_V1, ALPN_TCP_V2, DeltaMode, PeerSession, TcpAck, TcpForwardStats, TcpReq,
-        TcpRequestRejected, Version, bind_local_forward_listener, check_connect_ack, delta_version,
-        format_close_line, open_delta_tcp, read_delta_mode, read_postcard_prefix,
+        ALPN_TCP_V1, ALPN_TCP_V2, DeltaMode, PeerSession, TcpAck, TcpForwardStats, TcpOp, TcpReq,
+        TcpReqV2, TcpRequestRejected, Version, bind_local_forward_listener, check_connect_ack,
+        delta_version, finish_delta_open, format_close_line, open_delta_tcp, open_tcp,
+        read_delta_mode, read_postcard_prefix, request_connect,
     };
+
+    async fn connect_delta_test_pair(
+        client: &Endpoint,
+        server: &Endpoint,
+    ) -> (Connection, Connection) {
+        const TEST_ALPN: &[u8] = b"portl/test-delta-open";
+        server.inner().set_alpns(vec![TEST_ALPN.to_vec()]);
+        let (client, server) =
+            tokio::join!(client.inner().connect(server.addr(), TEST_ALPN), async {
+                server.inner().accept().await.unwrap().await.unwrap()
+            });
+        (client.unwrap(), server)
+    }
 
     fn session(alpns: &[&[u8]]) -> PeerSession {
         PeerSession {
@@ -553,19 +571,13 @@ mod tests {
 
     #[tokio::test]
     async fn delta_open_uses_only_the_requested_advertised_version_and_keeps_plain_bytes() {
-        const TEST_ALPN: &[u8] = b"portl/test-delta-open";
         const BANNER: &[u8] = b"\x00\x01server banner";
         const REQUEST: &[u8] = b"\x01\x00client payload";
         const PEER_DETAIL: &str = "peer-supplied detail";
 
         tokio::time::timeout(Duration::from_secs(5), async {
             let (client, server) = pair().await.unwrap();
-            server.inner().set_alpns(vec![TEST_ALPN.to_vec()]);
-            let (client, server) =
-                tokio::join!(client.inner().connect(server.addr(), TEST_ALPN), async {
-                    server.inner().accept().await.unwrap().await.unwrap()
-                },);
-            let client = client.unwrap();
+            let (client, server) = connect_delta_test_pair(&client, &server).await;
             let server_side = async {
                 for (version, host, ok) in [
                     (Version::V2, "v2.test", true),
@@ -598,6 +610,9 @@ mod tests {
                         assert_eq!(request.as_slice(), REQUEST);
                     }
                     send.finish().unwrap();
+                    if !ok {
+                        assert_eq!(recv.read(&mut [0]).await.unwrap(), 0);
+                    }
                 }
             };
             let client_side = async {
@@ -639,6 +654,98 @@ mod tests {
                 assert_eq!(format!("{err:#}"), "open TCP delta stream failed");
             };
             tokio::join!(server_side, client_side);
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn accept_connect(server: &Connection, alpn: &[u8]) -> (SendStream, RecvStream) {
+        let (send, recv) = server.accept_bi().await.unwrap();
+        let (preamble, recv) = if alpn == ALPN_TCP_V2 {
+            let (req, recv) = read_postcard_prefix::<TcpReqV2>(recv, 1024).await.unwrap();
+            assert!(matches!(req.op, TcpOp::Connect { host, port: 80 } if host == "cancel.test"));
+            (req.preamble, recv)
+        } else {
+            let (req, recv) = read_postcard_prefix::<TcpReq>(recv, 1024).await.unwrap();
+            assert_eq!(req.host, "cancel.test");
+            assert_eq!(req.port, 80);
+            (req.preamble, recv)
+        };
+        assert_eq!(preamble.alpn.as_bytes(), alpn);
+        let (recv, prefix) = recv.into_parts();
+        assert!(prefix.is_empty());
+        (send, recv)
+    }
+
+    async fn expect_upload_reset(mut recv: RecvStream) {
+        let read = recv.read(&mut [0]).await;
+        assert!(
+            matches!(&read, Err(ReadError::Reset(_))),
+            "expected QUIC reset instead of FIN, got {read:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_connect_ack_resets_plain_and_delta_uploads() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair().await.unwrap();
+            let (client, server) = connect_delta_test_pair(&client, &server).await;
+            for alpn in [
+                ALPN_TCP_V1,
+                ALPN_TCP_V2,
+                Version::V2.alpn(),
+                Version::V3.alpn(),
+            ] {
+                let session = session(&[alpn]);
+                let opening = async {
+                    if let Some(version) = Version::from_alpn(alpn) {
+                        open_delta_tcp(&client, &session, "cancel.test", 80, version)
+                            .await
+                            .map(drop)
+                    } else {
+                        open_tcp(&client, &session, "cancel.test", 80)
+                            .await
+                            .map(drop)
+                    }
+                };
+                // Drop the open future only once the entire request has reached the peer.
+                let (_reply, recv) = tokio::select! {
+                    result = opening => panic!("open completed before ACK: {result:?}"),
+                    accepted = accept_connect(&server, alpn) => accepted,
+                };
+                expect_upload_reset(recv).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_ack_before_delta_mode_resets_upload() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair().await.unwrap();
+            let (client, server) = connect_delta_test_pair(&client, &server).await;
+            for version in [Version::V2, Version::V3] {
+                let alpn = version.alpn();
+                let session = session(&[alpn]);
+                let accept = async {
+                    let (mut send, recv) = accept_connect(&server, alpn).await;
+                    super::write_tcp_ack(&mut send, true, None).await.unwrap();
+                    (send, recv)
+                };
+                // Wait for the client to consume the ACK, not merely for the peer to write it.
+                let (opened, (_reply, peer_recv)) = tokio::join!(
+                    request_connect(&client, &session, "cancel.test", 80, alpn),
+                    accept,
+                );
+                let (send, recv) = opened.unwrap();
+                tokio::select! {
+                    biased;
+                    result = finish_delta_open(send, recv) => panic!("open completed before mode: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+                expect_upload_reset(peer_recv).await;
+            }
         })
         .await
         .unwrap();

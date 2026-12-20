@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use portl_core::net::open_tcp;
+use portl_core::net::tcp_bridge::PendingSend;
 use portl_core::ticket::schema::{Capabilities, PortRule};
 use tokio::io::{AsyncWriteExt, copy};
 
@@ -50,10 +51,11 @@ async fn run_stdio_proxy(
     host: &str,
     port: u16,
 ) -> Result<ExitCode> {
-    let (mut send, mut recv) = open_tcp(connection, session, host, port).await?;
+    let (send, mut recv) = open_tcp(connection, session, host, port).await?;
+    let mut send = PendingSend::new(send);
     let mut upstream = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
-        copy(&mut stdin, &mut send)
+        copy(&mut stdin, send.get_mut())
             .await
             .context("copy ssh proxy stdin")?;
         send.finish().context("finish ssh proxy tcp send")?;

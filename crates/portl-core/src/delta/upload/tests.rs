@@ -1,7 +1,9 @@
+use std::pin::pin;
 use std::time::Duration;
 
+use futures_util::poll;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Chain, duplex};
-use tokio::time::timeout;
+use tokio::time::{Instant, advance, timeout};
 
 use super::{
     MAX_BODY, MAX_HEAD, MAX_MASKED, MIN_MASKED, Negotiated, RAW_CHUNK, UpgradeObserver, Upload,
@@ -52,19 +54,20 @@ async fn json_sse_request_survives_every_split_and_keep_alive() {
             let Some(Upload::Http {
                 head,
                 body: bytes,
-                scope: Some(_),
+                scope: Some(scope),
             }) = reader.next().await.unwrap()
             else {
                 panic!("failed to recognize complete request at split {split}");
             };
             assert_eq!(head, wire[..wire.len() - body.len()]);
             assert_eq!(bytes, body.as_bytes());
-            assert!(valid_http(&head, bytes.len()));
+            assert_eq!(valid_http(&head, bytes.len(), true).unwrap(), Some(scope));
+            assert!(valid_http(&head, bytes.len(), false).unwrap().is_none());
             assert_eq!(streamed_post_len(&head), Some(bytes.len() as u64));
             assert!(valid_plain_http(&head, bytes.len()));
             assert!(!valid_plain_http(&head, 0));
-            assert!(!valid_http(&head, bytes.len() + 1));
-            assert!(!valid_http(wire, bytes.len()));
+            assert!(valid_http(&head, bytes.len() + 1, true).is_err());
+            assert!(valid_http(wire, bytes.len(), true).is_err());
             assert_eq!(streamed_post_len(wire), None);
         }
         assert!(reader.next().await.unwrap().is_none());
@@ -93,7 +96,7 @@ async fn bodiless_request_then_post_keeps_exact_boundaries_at_every_split() {
             assert_eq!(head, first);
             assert!(valid_plain_http(&head, 0));
             assert!(!valid_plain_http(&head, 1));
-            assert!(!valid_http(&head, 0));
+            assert!(valid_http(&head, 0, false).is_err());
             assert_eq!(streamed_post_len(&head), None);
             let Some(Upload::Http { head, body, .. }) = reader.next().await.unwrap() else {
                 panic!("compression disabled after bodiless request at split {split}");
@@ -278,7 +281,7 @@ async fn oversized_posts_release_the_head_immediately_and_clip_at_eof() {
              Content-Length: {len}\r\n\r\n"
         );
         assert_eq!(streamed_post_len(head.as_bytes()), Some(len));
-        assert!(!valid_http(head.as_bytes(), MAX_BODY + 1));
+        assert!(valid_http(head.as_bytes(), MAX_BODY + 1, false).is_err());
         let (mut writer, socket) = duplex(512);
         writer.write_all(head.as_bytes()).await.unwrap();
         let mut reader = UploadReader::new(socket).with_version(Version::V3);
@@ -297,43 +300,71 @@ async fn oversized_posts_release_the_head_immediately_and_clip_at_eof() {
     }
 }
 
-#[tokio::test]
-async fn stalled_prefix_or_body_flushes_before_eof_and_late_bytes_survive() {
-    let large = post(
-        "/v1/messages",
-        "example.org",
-        "",
-        &"a".repeat(RAW_CHUNK * 2),
-    );
-    for prefix in [b"PO".as_slice(), &large.as_bytes()[..RAW_CHUNK + 512]] {
-        let (mut writer, socket) = duplex(prefix.len() + 32);
-        writer.write_all(prefix).await.unwrap();
-        let mut reader = UploadReader::new(socket);
-        let Some(Upload::Raw(first)) = timeout(Duration::from_secs(2), reader.next())
+#[tokio::test(start_paused = true)]
+async fn trickling_prefix_falls_back_at_the_absolute_deadline() {
+    let request = post("/v1/messages", "example.org", "", "{}");
+    let bytes = request.as_bytes();
+    let (mut writer, socket) = duplex(bytes.len() * 2);
+    writer.write_all(&bytes[..2]).await.unwrap();
+    let mut reader = UploadReader::new(socket);
+    let started = Instant::now();
+    let first = {
+        let mut next = pin!(reader.next());
+        assert!(poll!(&mut next).is_pending());
+        advance(Duration::from_millis(60)).await;
+        writer.write_all(&bytes[2..3]).await.unwrap();
+        assert!(poll!(&mut next).is_pending());
+        // 110 ms from the start, well before an idle timeout could fire.
+        timeout(Duration::from_millis(50), next)
             .await
+            .expect("trickled bytes extended the prefix deadline")
             .unwrap()
-            .unwrap()
-        else {
-            panic!("stalled TCP bytes were not released");
-        };
-        writer.write_all(b"late").await.unwrap();
-        writer.shutdown().await.unwrap();
-        let mut wire = first.to_vec();
-        wire.extend(raw_bytes(&mut reader).await);
-        assert_eq!(wire, [prefix, b"late"].concat());
-    }
+    };
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    let Some(Upload::Raw(first)) = first else {
+        panic!("expected raw prefix while the socket was open");
+    };
+    assert_eq!(first, &bytes[..3]);
+
+    writer.write_all(&bytes[3..]).await.unwrap();
+    writer.write_all(bytes).await.unwrap();
+    writer.shutdown().await.unwrap();
+    let mut wire = first.to_vec();
+    wire.extend(raw_bytes(&mut reader).await);
+    // An incomplete HTTP prefix has no trusted boundary to resume from.
+    assert_eq!(wire, [bytes, bytes].concat());
 }
 
-#[tokio::test]
-async fn timed_out_body_releases_capacity_and_stops_exactly_at_next_post() {
+#[tokio::test(start_paused = true)]
+async fn trickling_body_releases_capacity_and_stops_exactly_at_next_post() {
     let first = post("/v1/messages", "example.org", "", &"b".repeat(MAX_BODY));
     let next = post("/v1/messages", "example.org", "", "{}");
     let split = RAW_CHUNK + 512;
     let (mut writer, socket) = duplex(first.len() + next.len());
     writer.write_all(&first.as_bytes()[..split]).await.unwrap();
     let mut reader = UploadReader::new(socket);
-    let mut received = Vec::new();
-    while received.len() < split {
+    let started = Instant::now();
+    let head = {
+        let mut next = pin!(reader.next());
+        assert!(poll!(&mut next).is_pending());
+        advance(Duration::from_millis(150)).await;
+        writer
+            .write_all(&first.as_bytes()[split..=split])
+            .await
+            .unwrap();
+        assert!(poll!(&mut next).is_pending());
+        // 260 ms from the start, well before an idle timeout could fire.
+        timeout(Duration::from_millis(110), next)
+            .await
+            .expect("trickled bytes extended the body deadline")
+            .unwrap()
+    };
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    let Some(Upload::Raw(head)) = head else {
+        panic!("expected raw request head while the socket was open");
+    };
+    let mut received = head.to_vec();
+    while received.len() < split + 1 {
         let Some(Upload::Raw(bytes)) = timeout(Duration::from_secs(2), reader.next())
             .await
             .unwrap()
@@ -344,10 +375,13 @@ async fn timed_out_body_releases_capacity_and_stops_exactly_at_next_post() {
         assert!(bytes.len() <= RAW_CHUNK);
         received.extend_from_slice(&bytes);
     }
-    assert_eq!(received, &first.as_bytes()[..split]);
+    assert_eq!(received, &first.as_bytes()[..=split]);
     assert!(reader.pending.capacity() <= RAW_CHUNK);
     assert!(reader.body.capacity() <= RAW_CHUNK);
-    writer.write_all(&first.as_bytes()[split..]).await.unwrap();
+    writer
+        .write_all(&first.as_bytes()[split + 1..])
+        .await
+        .unwrap();
     writer.write_all(next.as_bytes()).await.unwrap();
     writer.shutdown().await.unwrap();
     while received.len() < first.len() {
@@ -895,7 +929,7 @@ async fn invalid_rsv_opcode_mask_or_fragment_chain_disables_later_frames() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_or_truncated_pmd_preserves_original_mask_and_resumes_at_next_boundary() {
     let request = offer();
     let reply = with_extension(SWITCHING, NO_CONTEXT);
@@ -908,9 +942,11 @@ async fn stalled_or_truncated_pmd_preserves_original_mask_and_resumes_at_next_bo
     let (mut writer, socket) = duplex(2 * wire.len());
     writer.write_all(first).await.unwrap();
     let mut reader = upgraded(&request, &reply, socket).await;
-    timeout(Duration::from_millis(150), expect_raw(&mut reader, first))
+    let started = Instant::now();
+    timeout(Duration::from_millis(20), expect_raw(&mut reader, first))
         .await
         .expect("PMD waited for the ordinary text body deadline");
+    assert!(started.elapsed() >= Duration::from_millis(8));
     writer.write_all(rest).await.unwrap();
     writer.write_all(&wire).await.unwrap();
     expect_raw(&mut reader, rest).await;
@@ -979,7 +1015,7 @@ fn mask_checks_arity_opcode_and_minimal_lengths_before_changing_bytes() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_ws_body_forwards_the_original_masked_bytes() {
     let (mut writer, socket) = duplex(UPGRADE.len() + HELLO.len());
     writer.write_all(UPGRADE).await.unwrap();

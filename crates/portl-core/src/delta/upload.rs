@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -404,15 +404,19 @@ pub(super) fn streamed_post_len(head: &[u8]) -> Option<u64> {
 }
 
 // Structured HTTP records keep the same eligibility and caps in both versions.
-pub(super) fn valid_http(head: &[u8], len: usize) -> bool {
-    matches!(classify(head, Version::V2, false), Some(Http::Post { len: n, .. }) if n == len)
+// Use the client's single parse to derive a scope only for tracked records.
+pub(super) fn valid_http(head: &[u8], len: usize, tracked: bool) -> Result<Option<[u8; 32]>> {
+    match classify(head, Version::V2, tracked) {
+        Some(Http::Post { len: n, scope }) if n == len => Ok(scope),
+        _ => bail!("invalid HTTP head"),
+    }
 }
 
 pub(super) fn valid_plain_http(head: &[u8], len: usize) -> bool {
-    if len == 0 {
-        matches!(classify(head, Version::V2, false), Some(Http::Plain))
-    } else {
-        valid_http(head, len)
+    match classify(head, Version::V2, false) {
+        Some(Http::Plain) => len == 0,
+        Some(Http::Post { len: n, .. }) => n == len,
+        _ => false,
     }
 }
 

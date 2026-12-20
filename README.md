@@ -15,10 +15,12 @@ used for NAT traversal when direct paths are unavailable.
 
 ## Status
 
-**v0.17.0** — Add `/delta` to a loopback TCP forward to compress eligible
-JSON uploads, server-sent events, and WebSocket traffic. Portl delivers
-the original bytes without waiting for the next event. Older peers can
-still use upload-only compression or ordinary TCP. See the
+**v0.17.1** — `/delta` uploads now reuse history only within the same HTTP
+session, Host, path and credential, and TCP forwards report resets and
+cancelled transfers instead of a clean end of stream. v0.17.0 added `/delta`
+on loopback TCP forwards to compress eligible JSON uploads, server-sent
+events, and WebSocket traffic; older peers can still use upload-only
+compression or ordinary TCP. See the
 [forwarding guide](docs/specs/080-cli.md#opt-in-streaming-compression-for-local-forwards)
 and [release notes](CHANGELOG.md).
 
@@ -77,7 +79,7 @@ curl -fsSL \
 
 The installer is idempotent. Re-run it to upgrade; by default it preserves
 whether this machine was already configured as a client or agent. Set
-`PORTL_VERSION=0.17.0` to pin a release. Use `--agent=off` to disable the
+`PORTL_VERSION=0.17.1` to pin a release. Use `--agent=off` to disable the
 service, or `--uninstall` to remove binaries and service while keeping
 `$PORTL_HOME`. By default, Portl stores local state under `~/.portl` on
 all operating systems (`config/`, `data/`, `state/`, and `run/` subdirs).
@@ -100,7 +102,7 @@ portl-agent down            # stop/disable service, keeping state
 
 ```bash
 # mise
-mise use -g github:KnickKnackLabs/portl@0.17.0
+mise use -g github:KnickKnackLabs/portl@0.17.1
 # mise only shims `portl`; run install.sh with PORTL_AGENT=1 if this machine should be shared.
 
 # cargo

@@ -265,7 +265,16 @@ pub(crate) fn ssh_agent_forward_enabled(session: &Session, remote_socket_path: &
     );
 }
 
-pub(crate) fn tcp_connect(session: &Session, host: &str, port: u16) {
+/// A successful dial needs a matching disconnect even if setup or forwarding
+/// is cancelled before the peer receives its acknowledgement.
+#[must_use = "keep the audit guard for the lifetime of the TCP connection"]
+pub(crate) struct TcpConnection<'a> {
+    session: &'a Session,
+    host: &'a str,
+    port: u16,
+}
+
+pub(crate) fn tcp_connect<'a>(session: &'a Session, host: &'a str, port: u16) -> TcpConnection<'a> {
     tracing::event!(
         Level::INFO,
         event = "audit.tcp_connect",
@@ -274,17 +283,24 @@ pub(crate) fn tcp_connect(session: &Session, host: &str, port: u16) {
         tcp_host = host,
         tcp_port = port,
     );
+    TcpConnection {
+        session,
+        host,
+        port,
+    }
 }
 
-pub(crate) fn tcp_disconnect(session: &Session, host: &str, port: u16) {
-    tracing::event!(
-        Level::INFO,
-        event = "audit.tcp_disconnect",
-        caller_endpoint_id = %hex::encode(session.caller_endpoint_id),
-        ticket_id = %hex::encode(session.ticket_id),
-        tcp_host = host,
-        tcp_port = port,
-    );
+impl Drop for TcpConnection<'_> {
+    fn drop(&mut self) {
+        tracing::event!(
+            Level::INFO,
+            event = "audit.tcp_disconnect",
+            caller_endpoint_id = %hex::encode(self.session.caller_endpoint_id),
+            ticket_id = %hex::encode(self.session.ticket_id),
+            tcp_host = self.host,
+            tcp_port = self.port,
+        );
+    }
 }
 
 #[cfg(test)]

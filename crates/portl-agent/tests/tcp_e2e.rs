@@ -3,19 +3,20 @@ mod common;
 #[path = "common/delta.rs"]
 mod delta;
 
+use std::io::ErrorKind;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use portl_agent::{AgentConfig, DiscoveryConfig, run_task};
 use portl_core::id::Identity;
-use portl_core::net::{open_tcp, open_ticket_v1};
+use portl_core::net::{accept_tcp_reverse_once, open_tcp, open_tcp_listen, open_ticket_v1};
 use portl_core::test_util::pair;
 use portl_core::ticket::mint::mint_root;
-use portl_core::ticket::schema::{Capabilities, PortRule, PortlTicket};
+use portl_core::ticket::schema::{Capabilities, PortRule, PortlTicket, TCP_LISTEN_CAP_BIT};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn tcp_forward_echo() -> Result<()> {
@@ -179,6 +180,115 @@ async fn tcp_forward_propagates_eof_both_directions() -> Result<()> {
 
     server_task.await??;
     shutdown(connection, client, server, agent).await
+}
+
+#[tokio::test]
+async fn tcp_forward_preserves_resets_after_prefix() -> Result<()> {
+    const PREFIX: &[u8] = b"prefix";
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let (client, server) = pair().await?;
+        let operator = Identity::new();
+        let agent = start_agent(server.clone(), &operator).await?;
+        let ticket = root_ticket(&operator, server.addr(), tcp_caps(port, port));
+        let (connection, session) = open_ticket_v1(&client, &ticket, &[], &operator).await?;
+
+        let (send, mut recv) = open_tcp(&connection, &session, "127.0.0.1", port).await?;
+        let (mut socket, _) = listener.accept().await?;
+        socket.write_all(PREFIX).await?;
+        let mut prefix = [0; PREFIX.len()];
+        recv.read_exact(&mut prefix).await?;
+        assert_eq!(&prefix, PREFIX);
+        // The QUIC peer has the prefix; abort TCP without sending a FIN.
+        socket.set_zero_linger()?;
+        drop(socket);
+        let quic_read = recv.read(&mut [0]).await;
+        drop(send);
+
+        let (mut send, _recv) = open_tcp(&connection, &session, "127.0.0.1", port).await?;
+        let (mut socket, _) = listener.accept().await?;
+        send.write_all(PREFIX).await?;
+        let mut prefix = [0; PREFIX.len()];
+        socket.read_exact(&mut prefix).await?;
+        assert_eq!(&prefix, PREFIX);
+        // The TCP peer has drained the prefix; reset QUIC without sending a FIN.
+        send.reset(1_u32.into())?;
+        let tcp_read = socket.read(&mut [0]).await;
+
+        shutdown(connection, client, server, agent).await?;
+        let pending = listener.into_std()?.accept();
+        assert!(
+            matches!(&pending, Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "unexpected additional destination dial or accept error: {pending:?}"
+        );
+        assert!(
+            matches!(&quic_read, Err(error) if error.kind() == ErrorKind::ConnectionReset)
+                && matches!(&tcp_read, Err(error) if error.kind() == ErrorKind::ConnectionReset),
+            "expected resets, got TCP reset at QUIC: {quic_read:?}; QUIC reset at TCP: {tcp_read:?}"
+        );
+        Ok(())
+    })
+    .await
+    .context("plain TCP reset propagation timed out")?
+}
+
+#[tokio::test]
+async fn tcp_reverse_forward_preserves_half_close_and_reset() -> Result<()> {
+    const HOST: &str = "127.0.0.1";
+    const REQUEST: &[u8] = b"reverse request";
+    const REPLY: &[u8] = b"delayed reply";
+    const PREFIX: &[u8] = b"prefix before reset";
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (client, server) = pair().await?;
+        let operator = Identity::new();
+        let agent = start_agent(server.clone(), &operator).await?;
+        let mut caps = tcp_caps(0, 0);
+        caps.presence |= TCP_LISTEN_CAP_BIT;
+        let ticket = root_ticket(&operator, server.addr(), caps);
+        let (connection, session) = open_ticket_v1(&client, &ticket, &[], &operator).await?;
+        let control = open_tcp_listen(&connection, &session, HOST, 0).await?;
+        let port = control.bound_port;
+
+        let mut socket = TcpStream::connect((HOST, port)).await?;
+        let mut accepted = accept_tcp_reverse_once(&connection, &session, HOST, port).await?;
+        socket.write_all(REQUEST).await?;
+        socket.shutdown().await?;
+        let mut request = [0; REQUEST.len()];
+        accepted.recv.read_exact(&mut request).await?;
+        assert_eq!(&request, REQUEST);
+        assert_eq!(accepted.recv.read(&mut [0]).await?, 0);
+
+        // Wait for the originator's EOF before sending the reply.
+        accepted.send.write_all(REPLY).await?;
+        accepted.send.finish()?;
+        let mut reply = [0; REPLY.len()];
+        socket.read_exact(&mut reply).await?;
+        assert_eq!(&reply, REPLY);
+        assert_eq!(socket.read(&mut [0]).await?, 0);
+
+        let mut socket = TcpStream::connect((HOST, port)).await?;
+        let mut accepted = accept_tcp_reverse_once(&connection, &session, HOST, port).await?;
+        socket.write_all(PREFIX).await?;
+        let mut prefix = [0; PREFIX.len()];
+        accepted.recv.read_exact(&mut prefix).await?;
+        assert_eq!(&prefix, PREFIX);
+        socket.set_zero_linger()?;
+        drop(socket);
+        let reset = accepted.recv.read(&mut [0]).await;
+
+        control.close()?;
+        shutdown(connection, client, server, agent).await?;
+        assert!(
+            matches!(&reset, Err(error) if error.kind() == ErrorKind::ConnectionReset),
+            "expected TCP reset at reverse QUIC stream, got {reset:?}"
+        );
+        Ok(())
+    })
+    .await
+    .context("reverse TCP forwarding timed out")?
 }
 
 #[tokio::test]

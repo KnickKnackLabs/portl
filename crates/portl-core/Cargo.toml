@@ -72,8 +72,8 @@ zstd             = { workspace = true }
 xxhash-rust      = { workspace = true }
 
 [dev-dependencies]
-portl-core = { version = "0.17.0", path = ".", features = ["test-util"] }
-tokio      = { workspace = true }
+portl-core = { version = "0.17.1", path = ".", features = ["test-util"] }
+tokio      = { workspace = true, features = ["test-util"] }
 tokio-websockets = { workspace = true, features = ["server"] }
 proptest   = { workspace = true }
 criterion  = { workspace = true }

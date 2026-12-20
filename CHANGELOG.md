@@ -5,6 +5,28 @@ All notable changes land here. This project follows
 
 ## Unreleased
 
+## 0.17.1 — 2026-12-20
+
+### Fixed
+
+- `/delta` forwards: the receiving side now checks that a compressed upload
+  reuses history from the same HTTP session, Host, path and credential, and
+  rejects a mismatch before forwarding any of it. It used to check only the
+  destination, so a mismatched upload could reach the service before the
+  stream failed. The wire format is unchanged and v0.17.0 peers interoperate.
+- TCP forwards now end with a reset when either side resets the connection
+  or the forward is cancelled, including during setup and after part of the
+  data was delivered. `portl tcp`, SOCKS, SSH-compatible forwards, Slicer
+  gateway tunnels and the agent could previously report such a failure as a
+  normal end of stream, so a truncated transfer looked complete.
+
+### Changed
+
+- The agent logs `audit.tcp_disconnect` for every `audit.tcp_connect`,
+  including forwards that fail or are cancelled during setup. In gateway
+  mode the disconnect record's `tcp_host` is now the upstream host, as in
+  the connect record, instead of the upstream URL.
+
 ## 0.17.0 — 2026-12-19
 
 ### Added

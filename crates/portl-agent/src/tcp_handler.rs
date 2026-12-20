@@ -4,9 +4,10 @@ use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, SendStream};
 use portl_core::delta::{self, History};
 use portl_core::net::stream_priority;
+use portl_core::net::tcp_bridge::{PendingSend, PendingTcp, forward_tcp};
 use portl_core::net::tcp_client::DeltaMode;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -16,9 +17,11 @@ use crate::session::Session;
 use crate::stream_io::BufferedRecv;
 
 const MAX_TCP_REQ_BYTES: usize = 64 * 1024;
+const STREAM_LIMIT: usize = 64;
+const HISTORY_LIMIT: usize = 8;
 // Idle authenticated connections can retain dictionaries after all streams close.
-static DELTA_STREAMS: Semaphore = Semaphore::const_new(64);
-static DELTA_HISTORIES: Semaphore = Semaphore::const_new(8);
+static DELTA_STREAMS: Semaphore = Semaphore::const_new(STREAM_LIMIT);
+static DELTA_HISTORIES: Semaphore = Semaphore::const_new(HISTORY_LIMIT);
 
 #[derive(Default)]
 pub(crate) struct DeltaSession<'a> {
@@ -88,6 +91,7 @@ pub(crate) async fn serve_stream(
     if preamble.peer_token != session.peer_token {
         bail!("invalid tcp preamble")
     }
+    let send = PendingSend::new(send);
 
     let alpn = preamble.alpn.as_bytes();
     if alpn == portl_proto::tcp_v2::ALPN_TCP_V2 {
@@ -109,7 +113,7 @@ pub(crate) async fn serve_stream(
 async fn serve_v2(
     connection: Connection,
     session: Session,
-    send: SendStream,
+    mut send: PendingSend,
     mut recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
 ) -> Result<()> {
@@ -126,11 +130,20 @@ async fn serve_v2(
         portl_proto::tcp_v2::TcpOp::Listen {
             bind_host,
             bind_port,
-        } => serve_listen(connection, session, send, recv, bind_host, bind_port).await,
+        } => {
+            serve_listen(
+                connection,
+                session,
+                send.into_inner(),
+                recv,
+                bind_host,
+                bind_port,
+            )
+            .await
+        }
         portl_proto::tcp_v2::TcpOp::Accepted { .. } => {
-            let mut send = send;
             write_ack(
-                &mut send,
+                send.get_mut(),
                 Err("client may not send tcp accepted requests".to_owned()),
             )
             .await?;
@@ -141,13 +154,13 @@ async fn serve_v2(
 
 async fn serve_connect(
     session: Session,
-    mut send: SendStream,
+    mut send: PendingSend,
     recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
     body: TcpReqBody,
     delta_stream: Option<(&DeltaSession<'_>, delta::Version)>,
 ) -> Result<()> {
-    stream_priority::apply(&send, stream_priority::forward());
+    stream_priority::apply(send.get_mut(), stream_priority::forward());
     let req = portl_proto::tcp_v1::TcpReq {
         preamble,
         host: body.host,
@@ -155,7 +168,7 @@ async fn serve_connect(
     };
 
     if let Err(error) = tcp_permits(&session.caps, &req) {
-        write_ack(&mut send, Err(error.to_owned())).await?;
+        write_ack(send.get_mut(), Err(error.to_owned())).await?;
         send.finish().context("finish rejected tcp ack")?;
         return Ok(());
     }
@@ -165,30 +178,30 @@ async fn serve_connect(
         .map(|(session, version)| (session.admit(&DELTA_STREAMS, &DELTA_HISTORIES), version));
 
     let tcp = match TcpStream::connect((req.host.as_str(), req.port)).await {
-        Ok(tcp) => tcp,
+        Ok(tcp) => PendingTcp::new(tcp),
         Err(err) => {
             let error = if delta_stream.is_some() {
                 "tcp connect failed".to_owned()
             } else {
                 err.to_string()
             };
-            write_ack(&mut send, Err(error)).await?;
+            write_ack(send.get_mut(), Err(error)).await?;
             send.finish().context("finish failed tcp ack")?;
             return Ok(());
         }
     };
 
-    audit::tcp_connect(&session, &req.host, req.port);
+    let _audit = audit::tcp_connect(&session, &req.host, req.port);
     write_ack(
-        &mut send,
+        send.get_mut(),
         Ok(admission.as_ref().map(|(admission, _)| admission.mode())),
     )
     .await?;
-    let result = match admission {
+    match admission {
         Some((Admission::Compressed { history, _stream }, version)) => {
             delta::agent(
-                tcp,
-                send,
+                tcp.into_inner(),
+                send.into_inner(),
                 recv,
                 history.clone(),
                 &req.host,
@@ -197,10 +210,12 @@ async fn serve_connect(
             )
             .await
         }
-        Some((Admission::Plain, _)) | None => copy_bidirectional_tcp(tcp, send, recv).await,
-    };
-    audit::tcp_disconnect(&session, &req.host, req.port);
-    result
+        Some((Admission::Plain, _)) | None => {
+            forward_tcp(tcp.into_inner(), send.into_inner(), recv)
+                .await
+                .map(|_| ())
+        }
+    }
 }
 
 async fn serve_listen(
@@ -228,11 +243,13 @@ async fn serve_listen(
     let bound_port = listener.local_addr()?.port();
     write_listen_ack(&mut send, true, None, Some(bound_port)).await?;
 
-    let mut control_task = tokio::spawn(wait_for_control_close(recv));
+    let control = wait_for_control_close(recv);
+    tokio::pin!(control);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (tcp, originator) = accepted.context("accept tcp listener connection")?;
+                let tcp = PendingTcp::new(tcp);
                 let connection = connection.clone();
                 let session = session.clone();
                 let bind_host = bind_host.clone();
@@ -242,8 +259,8 @@ async fn serve_listen(
                     }
                 });
             }
-            result = &mut control_task => {
-                result.context("join tcp listen control task")??;
+            result = &mut control => {
+                result?;
                 break;
             }
         }
@@ -256,13 +273,14 @@ async fn forward_accepted(
     session: Session,
     bind_host: String,
     bind_port: u16,
-    tcp: TcpStream,
+    tcp: PendingTcp,
     originator: std::net::SocketAddr,
 ) -> Result<()> {
-    let (mut send, recv) = connection
+    let (send, recv) = connection
         .open_bi()
         .await
         .context("open reverse tcp stream")?;
+    let mut send = PendingSend::new(send);
     let req = portl_proto::tcp_v2::TcpReqV2 {
         preamble: portl_proto::wire::StreamPreamble {
             peer_token: session.peer_token,
@@ -275,7 +293,8 @@ async fn forward_accepted(
             originator_port: originator.port(),
         },
     };
-    send.write_all(&postcard::to_stdvec(&req).context("encode reverse tcp request")?)
+    send.get_mut()
+        .write_all(&postcard::to_stdvec(&req).context("encode reverse tcp request")?)
         .await
         .context("write reverse tcp request")?;
     let mut recv = BufferedRecv::new(recv, Vec::new());
@@ -284,38 +303,18 @@ async fn forward_accepted(
         .await?
         .context("missing reverse tcp ack")?;
     if !ack.ok {
+        drop(tcp.into_inner());
+        send.finish()
+            .context("finish rejected reverse tcp request")?;
         bail!(
             "reverse tcp request rejected: {}",
             ack.error.unwrap_or_else(|| "unknown error".to_owned())
         );
     }
 
-    copy_bidirectional_tcp(tcp, send, recv).await
-}
-
-async fn copy_bidirectional_tcp(
-    tcp: TcpStream,
-    mut send: SendStream,
-    mut recv: BufferedRecv,
-) -> Result<()> {
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let upstream = async {
-        copy(&mut recv, &mut tcp_write)
-            .await
-            .context("copy quic->tcp")?;
-        tcp_write.shutdown().await.context("shutdown tcp write")?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let downstream = async {
-        copy(&mut tcp_read, &mut send)
-            .await
-            .context("copy tcp->quic")?;
-        send.finish().context("finish tcp stream")?;
-        Ok::<_, anyhow::Error>(())
-    };
-
-    tokio::try_join!(upstream, downstream)?;
-    Ok(())
+    forward_tcp(tcp.into_inner(), send.into_inner(), recv)
+        .await
+        .map(|_| ())
 }
 
 async fn wait_for_control_close(mut recv: BufferedRecv) -> Result<()> {
@@ -361,6 +360,9 @@ async fn write_listen_ack(
         .await
         .context("write tcp listen ack")
 }
+
+#[cfg(test)]
+mod admission_tests;
 
 #[cfg(test)]
 mod tests {

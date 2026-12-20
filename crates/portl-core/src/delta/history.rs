@@ -1,6 +1,6 @@
 //! HTTP dictionaries belong to one authenticated connection, not one TCP socket.
-//! Only the client knows the caller's scope. On the wire a generation names both
-//! a slot and its exact contents; the agent also checks the TCP destination.
+//! A generation names a slot and its exact contents. Both peers derive the
+//! caller scope from the HTTP head and bind the slot to that TCP destination.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -38,7 +38,7 @@ struct Pool {
 struct Key {
     host: Arc<str>,
     port: u16,
-    scope: Option<Scope>,
+    scope: Scope,
 }
 
 // The same eight slots hold both pending and published bodies. A key without a
@@ -246,7 +246,7 @@ impl Exchange {
         }
     }
 
-    fn key(&self, scope: Option<Scope>) -> Key {
+    fn key(&self, scope: Scope) -> Key {
         Key {
             host: Arc::clone(&self.host),
             port: self.port,
@@ -268,23 +268,31 @@ impl Exchange {
         let Some(scope) = scope else {
             return (0, None);
         };
-        let Some((seq, anchor)) = self.history.pool().reserve(self.key(Some(scope))) else {
+        let Some((seq, anchor)) = self.history.pool().reserve(self.key(scope)) else {
             return (0, None);
         };
         *stream = Stream::Reserved(seq);
         (seq, anchor)
     }
 
-    pub(super) fn lookup(&self, seq: u64, base: u64) -> Result<Option<Anchor>> {
+    pub(super) fn lookup(
+        &self,
+        seq: u64,
+        base: u64,
+        scope: Option<Scope>,
+    ) -> Result<Option<Anchor>> {
         if seq == 0 {
             ensure!(base == 0, "untracked HTTP request cannot use a base");
             return Ok(None);
         }
+        let Some(scope) = scope else {
+            bail!("missing HTTP history scope");
+        };
         let stream = &mut self.state().stream;
         if !matches!(*stream, Stream::Idle | Stream::Surplus) {
             bail!("unexpected HTTP history on untracked stream");
         }
-        let key = self.key(None);
+        let key = self.key(scope);
         let mut pool = self.history.pool();
         let slot = &pool.slots[index(seq)];
         let stale = seq < slot.seq;
@@ -464,7 +472,7 @@ impl Exchange {
         match stream {
             Stream::Pending(seq) => {
                 let seq = *seq;
-                self.observe_pending(stream, seq, bytes)
+                self.observe_pending(stream, seq, |response| response.feed(bytes))
             }
             Stream::Skipping(response) => {
                 let (outcome, span) = response.feed(bytes);
@@ -505,7 +513,12 @@ impl Exchange {
         }
     }
 
-    fn observe_pending(&self, stream: &mut Stream, seq: u64, bytes: &[u8]) -> Span {
+    fn observe_pending(
+        &self,
+        stream: &mut Stream,
+        seq: u64,
+        feed: impl FnOnce(&mut Response) -> (Outcome, Span),
+    ) -> Span {
         // Move just the observer out while feeding. Supersession can still drop
         // the body immediately; recheck the generation before publishing anything.
         let response = self
@@ -517,7 +530,7 @@ impl Exchange {
             self.disable(stream, "superseded");
             return Span::RAW;
         };
-        let (outcome, span) = response.feed(bytes);
+        let (outcome, span) = feed(&mut response);
         let mut pool = self.history.pool();
         let Some(slot) = pool.current(seq) else {
             drop(pool);
@@ -568,6 +581,11 @@ impl Drop for Exchange {
 }
 
 #[cfg(test)]
+mod agent_model;
+#[cfg(test)]
+mod client_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -599,12 +617,12 @@ mod tests {
         let first = socket(&client);
         let server = socket(&agent);
         let seq = start(&first, CALLER);
-        assert!(server.lookup(seq, 0)?.is_none());
+        assert!(server.lookup(seq, 0, Some(CALLER))?.is_none());
         server.begin(seq, Bytes::from_static(REQUEST));
         let (prefix, end) = RESPONSE.split_at(RESPONSE.len() - 1);
         server.observe(prefix);
         first.observe(prefix);
-        assert!(socket(&agent).lookup(seq + 8, seq).is_err());
+        assert!(socket(&agent).lookup(seq + 8, seq, Some(CALLER)).is_err());
         server.observe(end);
         assert_eq!(socket(&client).reserve(Some(CALLER)).0, 0);
         first.observe(end);
@@ -620,10 +638,16 @@ mod tests {
         assert_eq!(base.body, REQUEST);
         assert_eq!(base.reply, &b"{}"[..]);
         let peer = socket(&agent);
-        let remote = peer.lookup(new_seq, seq)?.expect("agent saw the same end");
+        let remote = peer
+            .lookup(new_seq, seq, Some(CALLER))?
+            .expect("agent saw the same end");
         assert_eq!(remote.body, base.body);
         assert_eq!(remote.reply, base.reply);
-        assert!(socket(&History::default()).lookup(new_seq, seq).is_err());
+        assert!(
+            socket(&History::default())
+                .lookup(new_seq, seq, Some(CALLER))
+                .is_err()
+        );
         assert!(
             socket(&History::default())
                 .reserve(Some(CALLER))
@@ -663,7 +687,7 @@ mod tests {
         let client = socket(&History::default());
         let agent = socket(&History::default());
         let mut seq = start(&client, CALLER);
-        agent.lookup(seq, 0)?;
+        agent.lookup(seq, 0, Some(CALLER))?;
         agent.begin(seq, Bytes::from_static(REQUEST));
         agent.observe(RESPONSE);
         client.observe(RESPONSE);
@@ -681,7 +705,13 @@ mod tests {
             }
             let (next, anchor) = client.reserve(Some(CALLER));
             assert_eq!(anchor.expect("same socket stays warm").seq, seq);
-            assert_eq!(agent.lookup(next, seq)?.expect("matching base").seq, seq);
+            assert_eq!(
+                agent
+                    .lookup(next, seq, Some(CALLER))?
+                    .expect("matching base")
+                    .seq,
+                seq
+            );
             for side in [&agent, &client] {
                 side.begin(next, Bytes::from_static(REQUEST));
                 side.observe(RESPONSE);
@@ -698,7 +728,7 @@ mod tests {
         let client = socket(&clients);
         let agent = socket(&agents);
         let seq = start(&client, CALLER);
-        agent.lookup(seq, 0)?;
+        agent.lookup(seq, 0, Some(CALLER))?;
         agent.begin(seq, Bytes::from_static(REQUEST));
         agent.observe(RESPONSE);
         client.observe(RESPONSE);
@@ -713,7 +743,12 @@ mod tests {
         let (next, anchor) = sibling.reserve(Some(CALLER));
         assert!(next > unused);
         assert_eq!(anchor.expect("restored generation").seq, seq);
-        assert_eq!(peer.lookup(next, seq)?.expect("agent still warm").seq, seq);
+        assert_eq!(
+            peer.lookup(next, seq, Some(CALLER))?
+                .expect("agent still warm")
+                .seq,
+            seq
+        );
         for side in [&peer, &sibling] {
             side.begin(next, Bytes::from_static(b"new"));
             side.observe(RESPONSE);
@@ -723,7 +758,10 @@ mod tests {
         let (later, anchor) = client.reserve(Some(CALLER));
         assert_eq!(anchor.expect("sibling won").seq, next);
         assert_eq!(
-            agent.lookup(later, next)?.expect("matching base").body,
+            agent
+                .lookup(later, next, Some(CALLER))?
+                .expect("matching base")
+                .body,
             "new"
         );
         Ok(())
@@ -756,25 +794,30 @@ mod tests {
     fn wrong_destination_slot_or_generation_does_not_consume_agent_base() -> Result<()> {
         let history = History::default();
         let first = socket(&history);
-        first.lookup(1, 0)?;
+        first.lookup(1, 0, Some(CALLER))?;
         first.begin(1, Bytes::from_static(REQUEST));
         first.observe(RESPONSE);
         assert!(
             Exchange::new(history.clone(), "other", 8317, Version::V2)
-                .lookup(9, 1)
+                .lookup(9, 1, Some(CALLER))
                 .is_err()
         );
         assert!(
             Exchange::new(history.clone(), "localhost", 8318, Version::V2)
-                .lookup(9, 1)
+                .lookup(9, 1, Some(CALLER))
                 .is_err()
         );
         let next = socket(&history);
-        assert!(next.lookup(0, 1).is_err());
-        assert!(next.lookup(1, 0).is_err());
-        assert!(next.lookup(10, 1).is_err());
-        assert!(next.lookup(17, 9).is_err());
-        assert_eq!(next.lookup(9, 1)?.expect("base retained").seq, 1);
+        assert!(next.lookup(0, 1, None).is_err());
+        assert!(next.lookup(1, 0, Some(CALLER)).is_err());
+        assert!(next.lookup(10, 1, Some(CALLER)).is_err());
+        assert!(next.lookup(17, 9, Some(CALLER)).is_err());
+        assert!(next.lookup(9, 1, None).is_err());
+        assert!(next.lookup(9, 1, Some([2; 32])).is_err());
+        assert_eq!(
+            next.lookup(9, 1, Some(CALLER))?.expect("base retained").seq,
+            1
+        );
         Ok(())
     }
 
@@ -862,17 +905,19 @@ mod tests {
     fn late_independent_is_delivered_once_and_cannot_advance_or_revoke_history() -> Result<()> {
         let history = History::default();
         let latest = socket(&history);
-        latest.lookup(9, 0)?;
+        latest.lookup(9, 0, Some(CALLER))?;
         latest.begin(9, Bytes::from_static(REQUEST));
         let late = socket(&history);
-        assert!(late.lookup(1, 0)?.is_none());
+        assert!(late.lookup(1, 0, Some(CALLER))?.is_none());
         late.begin(1, Bytes::from_static(b"late independent"));
-        assert!(socket(&history).lookup(1, 0).is_err());
+        assert!(socket(&history).lookup(1, 0, Some(CALLER)).is_err());
         latest.observe(RESPONSE);
         late.observe(RESPONSE);
-        assert!(socket(&history).lookup(9, 0).is_err());
-        assert!(late.lookup(1, 9).is_err());
-        let base = late.lookup(17, 9)?.expect("newer request preserved");
+        assert!(socket(&history).lookup(9, 0, Some(CALLER)).is_err());
+        assert!(late.lookup(1, 9, Some(CALLER)).is_err());
+        let base = late
+            .lookup(17, 9, Some(CALLER))?
+            .expect("newer request preserved");
         assert_eq!(base.body, REQUEST);
         assert_eq!(base.reply, &b"{}"[..]);
         Ok(())
@@ -882,14 +927,14 @@ mod tests {
     fn replay_window_counts_distinct_generations_even_across_large_gaps() -> Result<()> {
         let history = History::default();
         for n in 1..=REPLAY_WINDOW as u64 {
-            socket(&history).lookup(1 + 4096 * n, 0)?;
+            socket(&history).lookup(1 + 4096 * n, 0, Some(CALLER))?;
         }
-        assert!(socket(&history).lookup(1, 0).is_err());
-        assert!(socket(&history).lookup(4097, 0).is_err());
-        assert!(socket(&history).lookup(4121, 0)?.is_none());
-        assert!(socket(&history).lookup(4121, 0).is_err());
-        assert!(socket(&history).lookup(4105, 0).is_err());
-        assert!(socket(&history).lookup(4129, 0)?.is_none());
+        assert!(socket(&history).lookup(1, 0, Some(CALLER)).is_err());
+        assert!(socket(&history).lookup(4097, 0, Some(CALLER)).is_err());
+        assert!(socket(&history).lookup(4121, 0, Some(CALLER))?.is_none());
+        assert!(socket(&history).lookup(4121, 0, Some(CALLER)).is_err());
+        assert!(socket(&history).lookup(4105, 0, Some(CALLER)).is_err());
+        assert!(socket(&history).lookup(4129, 0, Some(CALLER))?.is_none());
         Ok(())
     }
 
@@ -897,23 +942,56 @@ mod tests {
     fn stale_begin_response_and_drop_cannot_overwrite_a_newer_writer() -> Result<()> {
         let history = History::default();
         let delayed = socket(&history);
-        delayed.lookup(1, 0)?;
+        delayed.lookup(1, 0, Some(CALLER))?;
         let stale = socket(&history);
-        stale.lookup(9, 0)?;
+        stale.lookup(9, 0, Some(CALLER))?;
         stale.begin(9, Bytes::from_static(b"stale"));
         let abandoned = socket(&history);
-        abandoned.lookup(17, 0)?;
+        abandoned.lookup(17, 0, Some(CALLER))?;
         let current = socket(&history);
-        current.lookup(25, 0)?;
+        current.lookup(25, 0, Some(CALLER))?;
         current.begin(25, Bytes::from_static(REQUEST));
         delayed.begin(1, Bytes::from_static(b"late"));
         stale.observe(RESPONSE);
         drop(abandoned);
-        assert!(socket(&history).lookup(17, 0).is_err());
+        assert!(socket(&history).lookup(17, 0, Some(CALLER)).is_err());
         current.observe(RESPONSE);
-        let anchor = socket(&history).lookup(33, 25)?.expect("latest writer");
+        let anchor = socket(&history)
+            .lookup(33, 25, Some(CALLER))?
+            .expect("latest writer");
         assert_eq!(anchor.body, REQUEST);
-        assert!(socket(&history).lookup(25, 0).is_err());
+        assert!(socket(&history).lookup(25, 0, Some(CALLER)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supersession_while_feeding_cannot_publish_under_the_new_generation() -> Result<()> {
+        let history = History::default();
+        let old = socket(&history);
+        let new = socket(&history);
+        old.lookup(1, 0, Some(CALLER))?;
+        old.begin(1, Bytes::from_static(b"old"));
+
+        // The pool lock is released for parsing. Schedule the other stream
+        // after the response is complete but before its receipt is published.
+        old.observe_pending(&mut old.state().stream, 1, |response| {
+            let result = response.feed(RESPONSE);
+            new.lookup(9, 0, Some(CALLER))
+                .expect("new independent upload");
+            result
+        });
+        let next = socket(&history);
+        assert!(
+            next.lookup(17, 9, Some(CALLER)).is_err(),
+            "claim 1, begin 1, feed 1, claim 9, publish 1 made unconfirmed base 9 available"
+        );
+        new.begin(9, Bytes::from_static(REQUEST));
+        new.observe(RESPONSE);
+        let base = next
+            .lookup(17, 9, Some(CALLER))?
+            .expect("confirmed generation");
+        assert_eq!(base.body, REQUEST);
+        assert_eq!(base.reply, &b"{}"[..]);
         Ok(())
     }
 
@@ -1028,7 +1106,7 @@ mod tests {
         for coalesced in [true, false] {
             let history = History::default();
             let agent = socket(&history);
-            agent.lookup(1, 0)?;
+            agent.lookup(1, 0, Some(CALLER))?;
             agent.begin(1, Bytes::from_static(REQUEST));
             if coalesced {
                 agent.observe(&[RESPONSE, b"extra"].concat());
@@ -1037,11 +1115,13 @@ mod tests {
                 agent.observe(b"ex");
                 agent.observe(b"tra");
             }
-            let anchor = agent.lookup(9, 1)?.expect("confirmed before surplus");
+            let anchor = agent
+                .lookup(9, 1, Some(CALLER))?
+                .expect("confirmed before surplus");
             assert_eq!(anchor.reply, &b"{}"[..]);
             agent.begin(9, Bytes::from_static(REQUEST));
             agent.observe(RESPONSE);
-            assert!(socket(&history).lookup(17, 9).is_err());
+            assert!(socket(&history).lookup(17, 9, Some(CALLER)).is_err());
         }
         Ok(())
     }
@@ -1110,13 +1190,13 @@ mod tests {
     fn superseded_before_or_during_reply_never_promotes_or_publishes() -> Result<()> {
         let history = History::default();
         let late = streaming(&history);
-        late.lookup(1, 0)?;
+        late.lookup(1, 0, Some(CALLER))?;
         let active = streaming(&history);
-        active.lookup(9, 0)?;
+        active.lookup(9, 0, Some(CALLER))?;
         active.begin(9, Bytes::from_static(REQUEST));
         assert_eq!(active.observe(&[EVENTS, b"a"].concat()).kind, Kind::Sse);
         let replacement = streaming(&history);
-        replacement.lookup(17, 0)?;
+        replacement.lookup(17, 0, Some(CALLER))?;
         replacement.begin(17, Bytes::from_static(REQUEST));
         late.begin(1, Bytes::from_static(REQUEST));
         let wire = [EVENTS, b"body"].concat();
@@ -1124,7 +1204,7 @@ mod tests {
         assert_eq!(active.observe(b"bcd"), Span::RAW);
         assert_eq!(replacement.observe(&wire).kind, Kind::Sse);
         let anchor = streaming(&history)
-            .lookup(25, 17)?
+            .lookup(25, 17, Some(CALLER))?
             .expect("replacement published");
         assert_eq!(anchor.reply, "body");
         Ok(())
@@ -1182,10 +1262,10 @@ mod tests {
         assert_eq!(failed.observe(unsupported), Span::RAW);
 
         let superseded = streaming(&history);
-        superseded.lookup(1, 0)?;
+        superseded.lookup(1, 0, Some(CALLER))?;
         superseded.begin(1, Bytes::from_static(REQUEST));
         let replacement = streaming(&history);
-        replacement.lookup(9, 0)?;
+        replacement.lookup(9, 0, Some(CALLER))?;
         assert_eq!(superseded.observe(RESPONSE), Span::RAW);
 
         let request = format!("{GET}{PMD_RESET}\r\n");
@@ -1211,13 +1291,17 @@ mod tests {
     #[test]
     fn unscoped_websocket_stops_http_publication_and_pending_switches() -> Result<()> {
         for agent in [socket(&History::default()), streaming(&History::default())] {
-            agent.lookup(1, 0)?;
+            agent.lookup(1, 0, Some(CALLER))?;
             agent.begin(1, Bytes::from_static(REQUEST));
             let (prefix, end) = RESPONSE.split_at(RESPONSE.len() - 1);
             agent.observe(prefix);
             agent.websocket();
             assert_eq!(agent.observe(end), Span::RAW);
-            assert!(streaming(&agent.history).lookup(9, 1).is_err());
+            assert!(
+                streaming(&agent.history)
+                    .lookup(9, 1, Some(CALLER))
+                    .is_err()
+            );
         }
         let agent = streaming(&History::default());
         agent.raw(format!("{GET}\r\n").as_bytes());

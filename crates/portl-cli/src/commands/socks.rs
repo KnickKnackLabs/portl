@@ -3,13 +3,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::Connection;
+use portl_core::net::tcp_bridge::{PendingSend, PendingTcp, forward_tcp};
 use portl_core::net::tcp_client::TcpForwardStats;
 use portl_core::net::{PeerSession, open_tcp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use super::network_lifecycle;
-use super::stream_io::forward_stream;
 
 const SUCCESS: u8 = 0x00;
 const GENERAL_FAILURE: u8 = 0x01;
@@ -67,29 +66,37 @@ struct RejectedRequest {
 }
 
 pub(crate) async fn forward_client(
-    mut local: TcpStream,
+    mut local: PendingTcp,
     peer: Option<(&Connection, &PeerSession)>,
     setup_timeout: Duration,
 ) -> Result<TcpForwardStats> {
     // Snapshot the peer at accept time. Offline clients never wait for a future
     // generation, and an established byte stream is never replayed on reconnect.
     let request = network_lifecycle::setup("SOCKS5 handshake", async {
-        negotiate_no_auth(&mut local).await?;
-        match read_connect_request(&mut local).await {
+        negotiate_no_auth(local.get_mut()).await?;
+        match read_connect_request(local.get_mut()).await {
             Ok(request) => Ok(request),
             Err(error) => {
-                write_reply(&mut local, reply_for_error(&error)).await?;
+                write_reply(local.get_mut(), reply_for_error(&error)).await?;
                 Err(error)
             }
         }
     })
-    .await?;
+    .await;
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            // No destination was requested; preserve any handshake failure reply.
+            drop(local.into_inner());
+            return Err(error);
+        }
+    };
     // While the peer reconnects, answer with a SOCKS failure at once so the
     // client fails fast instead of seeing a bare close or waiting on setup.
     let Some((connection, session)) =
         peer.filter(|(connection, _)| connection.close_reason().is_none())
     else {
-        write_reply(&mut local, NETWORK_UNREACHABLE).await?;
+        write_failure_reply(local, NETWORK_UNREACHABLE).await?;
         bail!("forward unavailable while peer reconnects");
     };
     let opened = tokio::time::timeout(
@@ -100,13 +107,13 @@ pub(crate) async fn forward_client(
     let (send, recv) = match opened {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
-            write_reply(&mut local, reply_for_error(&error)).await?;
+            write_failure_reply(local, reply_for_error(&error)).await?;
             return Err(error);
         }
         // The peer connection outlives a local outage (300 s QUIC idle timeout)
         // but cannot carry the request; that is the tunnel, not the destination.
         Err(_) => {
-            write_reply(&mut local, NETWORK_UNREACHABLE).await?;
+            write_failure_reply(local, NETWORK_UNREACHABLE).await?;
             bail!(
                 "SOCKS5 TCP forward setup deadline exceeded: peer did not answer within {}s",
                 setup_timeout.as_secs()
@@ -115,8 +122,10 @@ pub(crate) async fn forward_client(
     };
     // open_tcp returns only after the agent has accepted and connected the
     // destination. Domains remain untouched so resolution happens at the agent.
-    write_reply(&mut local, SUCCESS).await?;
-    let (upstream_bytes, downstream_bytes) = forward_stream(local, recv, send).await?;
+    let send = PendingSend::new(send);
+    write_reply(local.get_mut(), SUCCESS).await?;
+    let (upstream_bytes, downstream_bytes) =
+        forward_tcp(local.into_inner(), send.into_inner(), recv).await?;
     Ok(TcpForwardStats {
         upstream_bytes,
         downstream_bytes,
@@ -263,6 +272,12 @@ fn reply_for_error(error: &anyhow::Error) -> u8 {
         return HOST_UNREACHABLE;
     }
     GENERAL_FAILURE
+}
+
+async fn write_failure_reply(mut local: PendingTcp, reply: u8) -> Result<()> {
+    write_reply(local.get_mut(), reply).await?;
+    drop(local.into_inner());
+    Ok(())
 }
 
 async fn write_reply<S: AsyncWrite + Unpin>(stream: &mut S, reply: u8) -> Result<()> {

@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, SendStream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy};
+use portl_core::net::tcp_bridge::{PendingSend, PendingTcp, forward_tcp};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::AgentState;
@@ -24,107 +25,88 @@ pub(crate) async fn serve_stream(
     _connection: Connection,
     session: Session,
     state: Arc<AgentState>,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: BufferedRecv,
     preamble: portl_proto::wire::StreamPreamble,
 ) -> Result<()> {
+    let mut send = PendingSend::new(send);
     let body = recv
         .read_frame::<TcpReqBody>(MAX_TCP_REQ_BYTES)
         .await?
         .context("missing tcp request")?;
-    let req = portl_proto::tcp_v1::TcpReq {
-        preamble,
-        host: body.host,
-        port: body.port,
-    };
 
-    if req.preamble.peer_token != session.peer_token
-        || req.preamble.alpn != String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1)
+    if preamble.peer_token != session.peer_token
+        || preamble.alpn != String::from_utf8_lossy(portl_proto::tcp_v1::ALPN_TCP_V1)
     {
         bail!("invalid tcp preamble");
     }
 
-    let (upstream_url, upstream_host, upstream_port) = match &state.mode {
+    let (upstream_host, upstream_port) = match &state.mode {
         crate::AgentMode::Gateway {
-            upstream_url,
             upstream_host,
             upstream_port,
-        } => (upstream_url.clone(), upstream_host.clone(), *upstream_port),
+            ..
+        } => (upstream_host.as_str(), *upstream_port),
         crate::AgentMode::Listener => bail!("gateway stream called in listener mode"),
     };
 
+    let host_matches = body.host == upstream_host;
     let forced_req = portl_proto::tcp_v1::TcpReq {
-        preamble: req.preamble.clone(),
-        host: upstream_host.clone(),
+        preamble,
+        host: if host_matches {
+            body.host
+        } else {
+            upstream_host.to_owned()
+        },
         port: upstream_port,
     };
     if let Err(error) = tcp_permits(&session.caps, &forced_req) {
-        reject(&mut send, error).await?;
-        return Ok(());
+        return reject(send, error).await;
     }
-    if req.host != upstream_host || req.port != upstream_port {
-        reject(&mut send, "destination restricted by gateway mode").await?;
-        return Ok(());
+    if !host_matches || body.port != upstream_port {
+        return reject(send, "destination restricted by gateway mode").await;
     }
 
     let Some(bearer) = session.bearer.as_ref().filter(|bearer| !bearer.is_empty()) else {
-        reject(&mut send, "gateway mode requires a ticket bearer").await?;
-        return Ok(());
+        return reject(send, "gateway mode requires a ticket bearer").await;
     };
 
-    let tcp = match TcpStream::connect((upstream_host.as_str(), upstream_port)).await {
-        Ok(tcp) => tcp,
-        Err(err) => {
-            reject(&mut send, &err.to_string()).await?;
-            return Ok(());
-        }
+    let mut tcp = match TcpStream::connect((upstream_host, upstream_port)).await {
+        Ok(tcp) => PendingTcp::new(tcp),
+        Err(err) => return reject(send, &err.to_string()).await,
     };
 
-    audit::tcp_connect(&session, &upstream_host, upstream_port);
-    send.write_all(&postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
-        ok: true,
-        error: None,
-    })?)
-    .await
-    .context("write gateway tcp ack")?;
+    let _audit = audit::tcp_connect(&session, upstream_host, upstream_port);
+    send.get_mut()
+        .write_all(&postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
+            ok: true,
+            error: None,
+        })?)
+        .await
+        .context("write gateway tcp ack")?;
 
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    if !inject_authorization_header(&mut recv, &mut tcp_write, bearer).await? {
+    if !inject_authorization_header(&mut recv, tcp.get_mut(), bearer).await? {
+        // A clean FIN before any byte truncates nothing: close both sides
+        // without a reset, as before the guards existed.
+        drop(tcp.into_inner());
+        send.finish().context("finish empty gateway stream")?;
         bail!("gateway expected an HTTP/1.1 header block");
     }
 
-    let upstream = async {
-        copy(&mut recv, &mut tcp_write)
-            .await
-            .context("copy quic->gateway tcp")?;
-        tcp_write
-            .shutdown()
-            .await
-            .context("shutdown gateway tcp write")?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let downstream = async {
-        copy(&mut tcp_read, &mut send)
-            .await
-            .context("copy gateway tcp->quic")?;
-        send.finish().context("finish gateway tcp stream")?;
-        Ok::<_, anyhow::Error>(())
-    };
-
-    let result = tokio::try_join!(upstream, downstream).map(|_| ());
-    audit::tcp_disconnect(&session, &upstream_url, upstream_port);
-    result
+    forward_tcp(tcp.into_inner(), send.into_inner(), recv)
+        .await
+        .map(|_| ())
 }
 
-async fn reject(send: &mut SendStream, error: &str) -> Result<()> {
-    send.write_all(&postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
-        ok: false,
-        error: Some(error.to_owned()),
-    })?)
-    .await
-    .context("write rejected gateway tcp ack")?;
-    send.finish().context("finish rejected gateway tcp ack")?;
-    Ok(())
+async fn reject(mut send: PendingSend, error: &str) -> Result<()> {
+    send.get_mut()
+        .write_all(&postcard::to_stdvec(&portl_proto::tcp_v1::TcpAck {
+            ok: false,
+            error: Some(error.to_owned()),
+        })?)
+        .await
+        .context("write rejected gateway tcp ack")?;
+    send.finish().context("finish rejected gateway tcp ack")
 }
 
 async fn read_initial_headers<R>(recv: &mut R) -> Result<Option<Vec<u8>>>

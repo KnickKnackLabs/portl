@@ -8,11 +8,12 @@ use portl_agent::{AgentConfig, AgentMode, DiscoveryConfig, run_task};
 use portl_core::delta::{self, History, Stats, Version};
 use portl_core::endpoint::Endpoint;
 use portl_core::id::Identity;
+use portl_core::net::tcp_bridge::{PendingTcp, forward_tcp};
 use portl_core::net::tcp_client::{DeltaMode, delta_version, open_delta_tcp};
 use portl_core::net::{PeerSession, open_tcp, open_ticket_v1};
 use portl_core::test_util::pair;
 use portl_core::ticket::master::mint_master;
-use portl_core::ticket::schema::{Capabilities, MetaCaps};
+use portl_core::ticket::schema::{Capabilities, MetaCaps, PortlTicket};
 use portl_proto::meta_v1::{ALPN_META_V1, MetaReq, MetaResp};
 use portl_proto::tcp_v1::TcpReq;
 use portl_proto::wire::StreamPreamble;
@@ -89,6 +90,7 @@ impl Rig {
         let listener = TcpListener::bind((HOST, 0)).await?;
         let app = TcpStream::connect(listener.local_addr()?).await?;
         let (local, _) = listener.accept().await?;
+        let local = PendingTcp::new(local);
         let pump = match mode {
             Mode::V2 | Mode::Delta => {
                 let version = if matches!(mode, Mode::V2) {
@@ -100,7 +102,7 @@ impl Rig {
                     open_delta_tcp(&peer.connection, &peer.session, HOST, port, version).await?;
                 assert_eq!(selected, DeltaMode::Compressed);
                 tokio::spawn(delta::client(
-                    local,
+                    local.into_inner(),
                     send,
                     recv,
                     peer.history.clone(),
@@ -109,36 +111,28 @@ impl Rig {
                     version,
                 ))
             }
-            Mode::Raw | Mode::Chunk => {
-                let (mut send, mut recv) =
+            Mode::Raw => {
+                let (send, recv) = open_tcp(&peer.connection, &peer.session, HOST, port).await?;
+                let forward = forward_tcp(local.into_inner(), send, recv);
+                tokio::spawn(async move { forward.await.map(plain_stats) })
+            }
+            Mode::Chunk => {
+                let (mut send, recv) =
                     open_tcp(&peer.connection, &peer.session, HOST, port).await?;
-                // Mirror the CLI's raw forward_stream. The chunk control changes only
-                // the client's QUIC -> TCP copy, not agent code or the protocol.
+                // Control: chunked reads only on the client's QUIC -> TCP leg.
                 tokio::spawn(async move {
-                    let (mut read, mut write) = tokio::io::split(local);
+                    let (mut read, mut write) = tokio::io::split(local.into_inner());
                     let upload = async {
                         let bytes = copy(&mut read, &mut send).await?;
                         send.shutdown().await?;
                         Ok::<_, anyhow::Error>(bytes)
                     };
                     let download = async {
-                        let bytes = if matches!(mode, Mode::Chunk) {
-                            delta::chunk_copy(recv, &mut write).await?
-                        } else {
-                            copy(&mut recv, &mut write).await?
-                        };
+                        let bytes = delta::chunk_copy(recv, &mut write).await?;
                         write.shutdown().await?;
                         Ok::<_, anyhow::Error>(bytes)
                     };
-                    let (upstream_bytes, downstream_bytes) = tokio::try_join!(upload, download)?;
-                    Ok(Stats {
-                        upstream_bytes,
-                        download_framed_bytes: downstream_bytes,
-                        downstream_bytes,
-                        framed_bytes: upstream_bytes,
-                        raw_bytes: upstream_bytes,
-                        ..Stats::default()
-                    })
+                    tokio::try_join!(upload, download).map(plain_stats)
                 })
             }
         };
@@ -200,6 +194,17 @@ enum Mode {
     Chunk,
     V2,
     Delta,
+}
+
+fn plain_stats((upstream_bytes, downstream_bytes): (u64, u64)) -> Stats {
+    Stats {
+        upstream_bytes,
+        download_framed_bytes: downstream_bytes,
+        downstream_bytes,
+        framed_bytes: upstream_bytes,
+        raw_bytes: upstream_bytes,
+        ..Stats::default()
+    }
 }
 
 struct Flow {
@@ -683,8 +688,9 @@ async fn requires_advertisement_and_permitted_destination() -> Result<()> {
     .await?
 }
 
-#[tokio::test]
-async fn gateway_denies_both_delta_preambles_before_dial() -> Result<()> {
+async fn with_gateway(
+    check: impl AsyncFnOnce(&Rig, &PortlTicket, u16) -> Result<Connection>,
+) -> Result<()> {
     timeout(LIMIT, async {
         let (client, server) = pair().await?;
         let destination = TcpListener::bind((HOST, 0)).await?;
@@ -712,10 +718,26 @@ async fn gateway_denies_both_delta_preambles_before_dial() -> Result<()> {
             300,
             operator.verifying_key(),
         )?;
+        let rig = Rig {
+            client,
+            server,
+            operator,
+            agent,
+            destination,
+        };
+        let connection = check(&rig, &ticket, port).await?;
+        shutdown(connection, rig.client, rig.server, rig.agent).await?;
+        no_pending_dial(rig.destination)
+    })
+    .await?
+}
 
+#[tokio::test]
+async fn gateway_denies_both_delta_preambles_before_dial() -> Result<()> {
+    with_gateway(async |rig, ticket, port| {
         let reject = async |version: Version| {
             let (connection, mut session) =
-                open_ticket_v1(&client, &ticket, &[], &operator).await?;
+                open_ticket_v1(&rig.client, ticket, &[], &rig.operator).await?;
             discover(&connection, &mut session).await?;
             assert_eq!(delta_version(&session), None);
 
@@ -738,11 +760,50 @@ async fn gateway_denies_both_delta_preambles_before_dial() -> Result<()> {
             Ok::<_, anyhow::Error>(connection)
         };
         reject(Version::V2).await?;
-        let connection = reject(Version::V3).await?;
-        shutdown(connection, client, server, agent).await?;
-        no_pending_dial(destination)
+        reject(Version::V3).await
     })
-    .await?
+    .await
+}
+
+#[tokio::test]
+async fn gateway_tcp_v1_preserves_resets_during_and_after_header_rewrite() -> Result<()> {
+    const PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
+    with_gateway(async |rig, ticket, port| {
+        let (connection, session) = open_ticket_v1(&rig.client, ticket, &[], &rig.operator).await?;
+        let (mut send, mut recv) = open_tcp(&connection, &session, HOST, port).await?;
+        let (mut upstream, _) = rig.destination.accept().await?;
+        send.write_all(
+            b"GET / HTTP/1.1\r\nHost: example.invalid\r\nAuthorization: Bearer ignored\r\n\
+              Connection: keep-alive\r\n\r\n",
+        )
+        .await?;
+        expect(
+            &mut upstream,
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer synthetic-gateway-token\r\n\
+              Connection: close\r\nHost: example.invalid\r\n\r\n",
+        )
+        .await?;
+        upstream.write_all(PREFIX).await?;
+        let mut prefix = [0; PREFIX.len()];
+        recv.read_exact(&mut prefix).await?;
+        assert_eq!(&prefix, PREFIX);
+        upstream.set_zero_linger()?;
+        drop(upstream);
+        let error = recv.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        drop(send);
+
+        // The gateway has dialed, but must not forward an incomplete header block.
+        let (mut send, _recv) = open_tcp(&connection, &session, HOST, port).await?;
+        let (mut upstream, _) = rig.destination.accept().await?;
+        send.write_all(b"GET / HTTP/1.1\r\nHost:").await?;
+        send.reset(1_u32.into())?;
+        let error = upstream.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        Ok(connection)
+    })
+    .await
 }
 
 fn percentiles(samples: &mut [Duration]) -> [u128; 3] {

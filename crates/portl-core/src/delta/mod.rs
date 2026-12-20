@@ -1,22 +1,23 @@
 //! Opt-in TCP forwarding with framed uploads and version-specific downloads.
 
 use std::io::{self, IoSlice};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use iroh::endpoint::SendStream;
-use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::io::BufferedRecv;
+use crate::net::tcp_bridge::{PendingSend, PendingTcp, tcp_shutdown};
 
 #[cfg(feature = "test-util")]
 pub mod codec;
 #[cfg(not(feature = "test-util"))]
 mod codec;
 mod download;
+#[cfg(test)]
+mod framing_model;
 mod history;
 mod record;
 #[cfg(test)]
@@ -91,89 +92,16 @@ pub struct Stats {
     pub masked_reused_bytes: u64,
 }
 
-// A bare SendStream implicitly sends FIN on drop. Arm this guard before returning
-// either future so even cancellation before the first poll sends a reset instead.
-struct PendingSend {
-    stream: SendStream,
-    finished: bool,
-}
-
-impl PendingSend {
-    fn new(stream: SendStream) -> Self {
-        Self {
-            stream,
-            finished: false,
-        }
-    }
-
-    fn finish(mut self) -> Result<()> {
-        self.stream.finish().context("finish delta stream")?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for PendingSend {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.stream.reset(1_u32.into());
-        }
-    }
-}
-
-// Dropping a TCP stream normally sends FIN, which can make a truncated
-// close-delimited response look complete. Only arm abortive close on failure:
-// the two successful half-closes must still drain queued bytes independently.
-struct PendingTcp {
-    stream: TcpStream,
-    finished: bool,
-}
-
-impl PendingTcp {
-    fn finish(mut self) {
-        self.finished = true;
-    }
-}
-
-impl Drop for PendingTcp {
-    fn drop(&mut self) {
-        if !self.finished
-            && SockRef::from(&self.stream)
-                .set_linger(Some(Duration::ZERO))
-                .is_err()
-        {
-            tracing::warn!(
-                target: "portl_delta",
-                event = "portl.delta.reset_failed",
-                "Could not arm TCP reset"
-            );
-        }
-    }
-}
-
 fn bridge_tcp<T>(
     stream: TcpStream,
-    run: impl AsyncFnOnce(&mut TcpStream) -> Result<T>,
+    run: impl AsyncFnOnce(&mut TcpStream, &mut bool) -> Result<T>,
 ) -> impl Future<Output = Result<T>> {
     // Like PendingSend, own the guard even if the future is never polled.
-    let mut tcp = PendingTcp {
-        stream,
-        finished: false,
-    };
+    let mut tcp = PendingTcp::new(stream);
     async move {
-        tcp.stream.set_nodelay(true).context("set TCP_NODELAY")?;
-        let result = run(&mut tcp.stream).await?;
-        tcp.finish();
-        Ok(result)
-    }
-}
-
-// macOS can report ENOTCONN when shutdown races the peer closing. Never
-// apply this exception to a read, a write, or the QUIC stream's finish.
-fn tcp_shutdown(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
-        other => other,
+        let (stream, delivered) = tcp.bridge_parts();
+        stream.set_nodelay(true).context("set TCP_NODELAY")?;
+        run(stream, delivered).await
     }
 }
 
@@ -189,17 +117,17 @@ pub fn client(
 ) -> impl Future<Output = Result<Stats>> + Send + use<> {
     let mut send = PendingSend::new(send);
     let exchange = Exchange::new(history, host, port, version);
-    bridge_tcp(tcp, async move |tcp| {
+    bridge_tcp(tcp, async move |tcp, delivered| {
         let (input, mut output) = tcp.split();
         let upload = async {
-            let stats = record::encode(input, &mut send.stream, &exchange).await?;
-            send.finish()?;
+            let stats = record::encode(input, send.get_mut(), &exchange).await?;
+            send.finish().context("finish delta stream")?;
             Ok::<_, anyhow::Error>(stats)
         };
         let download = async {
             match version {
                 Version::V2 => {
-                    let bytes = copy_response(recv, output, |bytes| {
+                    let bytes = copy_response(recv, output, delivered, |bytes| {
                         exchange.observe(bytes);
                     })
                     .await?;
@@ -214,7 +142,8 @@ pub fn client(
                     // Read the BufferedRecv itself so a coalesced ACK prefix is
                     // decoded before polling QUIC again.
                     let report = download::decode(recv, &mut output, &exchange).await?;
-                    tcp_shutdown(output.shutdown().await).context("shutdown TCP response")?;
+                    tcp_shutdown(output.shutdown().await, delivered)
+                        .context("shutdown TCP response")?;
                     Ok::<_, anyhow::Error>(report)
                 }
             }
@@ -240,11 +169,11 @@ pub fn agent(
 ) -> impl Future<Output = Result<()>> + Send + use<> {
     let mut send = PendingSend::new(send);
     let exchange = Exchange::new(history, host, port, version);
-    bridge_tcp(tcp, async move |tcp| {
+    bridge_tcp(tcp, async move |tcp, delivered| {
         let (mut input, mut output) = tcp.split();
         let upload = async {
             record::decode(recv, &mut output, &exchange).await?;
-            tcp_shutdown(output.shutdown().await).context("shutdown TCP upload")
+            tcp_shutdown(output.shutdown().await, delivered).context("shutdown TCP upload")
         };
         let download = async {
             match version {
@@ -257,15 +186,15 @@ pub fn agent(
                         }
                         let bytes = &buffer[..n];
                         exchange.observe(bytes);
-                        send.stream
+                        send.get_mut()
                             .write_all(bytes)
                             .await
                             .context("write QUIC response")?;
                     }
                 }
-                Version::V3 => download::encode(input, &mut send.stream, &exchange).await?,
+                Version::V3 => download::encode(input, send.get_mut(), &exchange).await?,
             }
-            send.finish()
+            send.finish().context("finish delta stream")
         };
         tokio::try_join!(upload, download)?;
         Ok(())
@@ -275,6 +204,7 @@ pub fn agent(
 async fn copy_response(
     recv: BufferedRecv,
     mut tcp: impl AsyncWrite + Unpin,
+    delivered: &mut bool,
     observe: impl Fn(&[u8]),
 ) -> Result<u64> {
     const BATCH: usize = 16;
@@ -307,7 +237,7 @@ async fn copy_response(
             .context("write TCP response")?;
         batch.fill_with(Bytes::new);
     }
-    tcp_shutdown(tcp.shutdown().await).context("shutdown TCP response")?;
+    tcp_shutdown(tcp.shutdown().await, delivered).context("shutdown TCP response")?;
     Ok(copied)
 }
 
@@ -330,15 +260,19 @@ async fn write_batch(
 /// Measure the ordered response copy path without a history observer.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn chunk_copy(recv: BufferedRecv, tcp: impl AsyncWrite + Unpin) -> Result<u64> {
-    copy_response(recv, tcp, |_| {}).await
+    copy_response(recv, tcp, &mut false, |_| {}).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use iroh::endpoint::{Connection, ReadError, RecvStream};
     use tokio::net::TcpListener;
 
     use crate::endpoint::Endpoint;
+    use crate::net::tcp_bridge::forward_tcp;
+    use crate::wire::tcp::ALPN_TCP_V1;
 
     use super::*;
 
@@ -356,14 +290,11 @@ mod tests {
     async fn quic_streams(
         dialer: &Endpoint,
         listener: &Endpoint,
-        version: Version,
+        alpn: &[u8],
     ) -> Result<(ConnectedStream, ConnectedStream)> {
-        listener.inner().set_alpns(vec![version.alpn().to_vec()]);
+        listener.inner().set_alpns(vec![alpn.to_vec()]);
         let open = async {
-            let conn = dialer
-                .inner()
-                .connect(listener.addr(), version.alpn())
-                .await?;
+            let conn = dialer.inner().connect(listener.addr(), alpn).await?;
             let (mut send, recv) = conn.open_bi().await?;
             // The first write makes the stream visible to the acceptor.
             send.write_all(&[0]).await?;
@@ -391,18 +322,27 @@ mod tests {
         Ok(())
     }
 
+    async fn expect_quic_reset(mut peer: RecvStream) -> Result<()> {
+        let read = peer.read(&mut [0]).await;
+        assert!(
+            matches!(&read, Err(ReadError::Reset(code)) if *code == 1_u32.into()),
+            "expected QUIC reset instead of FIN, got {read:?}",
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn banner_and_reverse_traffic_survive_tcp_half_close() -> Result<()> {
         let (stream, mut peer) = tcp_pair().await?;
         peer.write_all(b"banner").await?;
-        let bridge = bridge_tcp(stream, async |tcp| {
+        let bridge = bridge_tcp(stream, async |tcp, delivered| {
             assert!(tcp.nodelay()?);
             let (mut input, mut output) = tcp.split();
             let mut banner = [0; 6];
             input.read_exact(&mut banner).await?;
             assert_eq!(&banner, b"banner");
             output.write_all(b"request").await?;
-            tcp_shutdown(output.shutdown().await)?;
+            tcp_shutdown(output.shutdown().await, delivered)?;
 
             let mut request = Vec::new();
             peer.read_to_end(&mut request).await?;
@@ -421,7 +361,7 @@ mod tests {
     async fn failed_bridge_resets_after_partial_response_even_with_request_fin() -> Result<()> {
         let (stream, mut peer) = tcp_pair().await?;
         peer.shutdown().await?;
-        let error = bridge_tcp(stream, async |tcp| {
+        let error = bridge_tcp(stream, async |tcp, _| {
             tcp.write_all(b"partial").await?;
             peer.read_exact(&mut [0; 7]).await?;
             tcp.read_exact(&mut [0]).await?;
@@ -437,13 +377,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_before_or_during_io_resets_tcp() -> Result<()> {
-        let (stream, peer) = tcp_pair().await?;
-        drop(bridge_tcp(stream, async |_| Ok(())));
-        expect_reset(peer).await?;
-
+    async fn cancelling_during_io_resets_tcp() -> Result<()> {
         let (stream, mut peer) = tcp_pair().await?;
-        let task = tokio::spawn(bridge_tcp(stream, async |tcp| {
+        let task = tokio::spawn(bridge_tcp(stream, async |tcp, _| {
             tcp.write_all(b"x").await?;
             tcp.read_exact(&mut [0]).await?;
             Ok(())
@@ -455,12 +391,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_preserves_only_completed_tcp_delivery() -> Result<()> {
+        for complete in [false, true] {
+            let (stream, mut peer) = tcp_pair().await?;
+            let (sent, ready) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(bridge_tcp(stream, async move |tcp, delivered| {
+                if complete {
+                    tcp.write_all(b"response").await?;
+                    tcp_shutdown(tcp.shutdown().await, delivered)?;
+                }
+                sent.send(()).unwrap();
+                std::future::pending::<Result<()>>().await
+            }));
+            ready.await?;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            if complete {
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response).await?;
+                assert_eq!(response, b"response");
+            } else {
+                expect_reset(peer).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_bridges_before_first_poll_resets_tcp_and_quic() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (dialer, listener) = crate::test_util::pair().await?;
+            for version in [None, Some(Version::V2), Some(Version::V3)] {
+                let alpn = version.map_or(ALPN_TCP_V1, Version::alpn);
+                for client_side in [true, false] {
+                    let (local, remote) = quic_streams(&dialer, &listener, alpn).await?;
+                    let ((_conn, send, recv), (_peer_conn, _peer_send, peer_recv)) = if client_side
+                    {
+                        (local, remote)
+                    } else {
+                        (remote, local)
+                    };
+                    let (tcp, peer_tcp) = tcp_pair().await?;
+                    let recv = BufferedRecv::new(recv, Vec::new());
+                    match version {
+                        None => drop(forward_tcp(tcp, send, recv)),
+                        Some(version) if client_side => drop(client(
+                            tcp,
+                            send,
+                            recv,
+                            History::default(),
+                            "example.invalid",
+                            80,
+                            version,
+                        )),
+                        Some(version) => drop(agent(
+                            tcp,
+                            send,
+                            recv,
+                            History::default(),
+                            "example.invalid",
+                            80,
+                            version,
+                        )),
+                    }
+                    tokio::try_join!(expect_reset(peer_tcp), expect_quic_reset(peer_recv))?;
+                }
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn buffered_banner_is_immediate_and_reply_fin_keeps_upload_open() -> Result<()> {
         let (dialer, listener) = crate::test_util::pair().await?;
         for version in [Version::V2, Version::V3] {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let ((_client_conn, send, recv), (_server_conn, mut remote_send, remote_recv)) =
-                    quic_streams(&dialer, &listener, version).await?;
+                    quic_streams(&dialer, &listener, version.alpn()).await?;
                 let (tcp, mut peer) = tcp_pair().await?;
                 let (prefix, suffix): (&[u8], &[u8]) = match version {
                     Version::V2 => (b"ban", b"ner"),
@@ -517,8 +525,8 @@ mod tests {
     async fn missing_download_end_resets_tcp_and_quic_upload() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (dialer, listener) = crate::test_util::pair().await?;
-            let ((_client_conn, send, recv), (_server_conn, mut remote_send, mut remote_recv)) =
-                quic_streams(&dialer, &listener, Version::V3).await?;
+            let ((_client_conn, send, recv), (_server_conn, mut remote_send, remote_recv)) =
+                quic_streams(&dialer, &listener, ALPN_V3).await?;
             let (tcp, mut peer) = tcp_pair().await?;
             let bridge = client(
                 tcp,
@@ -537,11 +545,7 @@ mod tests {
 
                 remote_send.finish()?;
                 expect_reset(peer).await?;
-                assert!(matches!(
-                    remote_recv.read(&mut [0]).await,
-                    Err(ReadError::Reset(code)) if code == 1_u32.into()
-                ));
-                Ok::<_, anyhow::Error>(())
+                expect_quic_reset(remote_recv).await
             };
             let (result, checked) = tokio::join!(bridge, drive);
             assert!(result.is_err());
@@ -553,9 +557,14 @@ mod tests {
     #[test]
     fn shutdown_accepts_only_already_disconnected_errors() {
         use io::ErrorKind;
-        tcp_shutdown(Err(ErrorKind::NotConnected.into())).unwrap();
+        let mut delivered = false;
+        tcp_shutdown(Err(ErrorKind::NotConnected.into()), &mut delivered).unwrap();
+        assert!(delivered);
         for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
-            assert_eq!(tcp_shutdown(Err(kind.into())).unwrap_err().kind(), kind);
+            let mut delivered = false;
+            let error = tcp_shutdown(Err(kind.into()), &mut delivered).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert!(!delivered);
         }
     }
 

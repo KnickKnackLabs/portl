@@ -52,6 +52,7 @@ fn small_work(body: usize, anchor: Option<&Anchor>) -> bool {
 // Acquire only after all input is in memory. Cancellation of the async caller
 // must not release the permit while the blocking worker is still running.
 async fn compute<T: Send + 'static>(
+    cpu: &'static Semaphore,
     inline: bool,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(T, Timing)> {
@@ -68,7 +69,7 @@ async fn compute<T: Send + 'static>(
     if inline {
         return run();
     }
-    let permit = CPU.acquire().await?;
+    let permit = cpu.acquire().await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         run()
@@ -135,7 +136,7 @@ async fn prepare(
             Timing::default(),
         ));
     }
-    compute(small_work(body.len(), anchor.as_ref()), move || {
+    compute(&CPU, small_work(body.len(), anchor.as_ref()), move || {
         let encoded = codec::encode(&body, anchor.as_ref())?;
         // The original head is present either way. Even with framing, never
         // expand a compressed request beyond its original TCP byte count.
@@ -416,7 +417,7 @@ async fn inflate(
             .payload
             .get(4)
             .is_some_and(|flags| flags & 0x20 != 0);
-    let (decoded, _) = compute(inline, move || {
+    let (decoded, _) = compute(&CPU, inline, move || {
         let body = codec::decode(&encoded, anchor.as_ref())?;
         let wire = wire_body(ws_head.as_deref(), body.clone())?;
         Ok((body, wire))
@@ -469,9 +470,11 @@ async fn read_framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         guard(&bytes[..GUARD_OFFSET], &head) == check,
         "invalid delta header"
     );
-    if tag == HTTP {
-        ensure!(upload::valid_http(&head, len as usize), "invalid HTTP head");
-    }
+    let scope = if tag == HTTP {
+        upload::valid_http(&head, len as usize, seq != 0)?
+    } else {
+        None
+    };
     let (body, wire) = if tag == MASKED {
         masked::read(reader, &head, ws.take(), keep, payload_len, sum).await?
     } else {
@@ -485,7 +488,7 @@ async fn read_framed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             payload: payload.freeze(),
         };
         let anchor = if tag == HTTP {
-            exchange.lookup(seq, base)?
+            exchange.lookup(seq, base, scope)?
         } else {
             ws.take()
         };
